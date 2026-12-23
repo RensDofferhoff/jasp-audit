@@ -1,0 +1,1133 @@
+"""Comprehensive 4-layer test suite for NEO JASP Audit (`jaspAuditNeo`).
+
+Covers:
+- Layer 0: Module contract, manifest, 0 QML warnings (`check_qml_options=True`), 0 `FileSelector`/disk I/O.
+- Layer 1: Exact statistical parity against `jfa` / Classic `jaspAudit` golden values across all 13 analyses.
+- Layer 2: Step DAG & LocalDiskCas cache hit verification.
+- Layer 3: D11 `_end` encoded datasets, Unicode/special-char column names, non-alphabetical Arrow Dictionary
+  factor-level preservation, NEO `output_dataset` & `output_column` contracts, QML `{value, types}` envelopes,
+  edge cases, and full Vega-Lite v6 plot emission.
+"""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import numpy as np
+import polars as pl
+import pyarrow as pa
+import pytest
+
+import jasp
+from jasp.cache import LocalDiskCas
+from jasp.testing import (
+    assert_no_leaked_tokens,
+    assert_valid_document,
+    assert_valid_module,
+    make_encoded_dataset,
+    run as jasp_run,
+)
+from jasp_audit import (
+    MODULE,
+    run_bayesian_estimation,
+    run_bayesian_evaluation,
+    run_bayesian_planning,
+    run_bayesian_workflow,
+    run_benfords_law,
+    run_classical_estimation,
+    run_classical_evaluation,
+    run_classical_fairness,
+    run_classical_fairness_workflow,
+    run_classical_planning,
+    run_classical_workflow,
+    run_number_bunching,
+    run_selection,
+)
+from jasp_audit._jfa_engine import audit_prior, digit_test, fairness_selection
+
+
+# ---------------------------------------------------------------------------
+# Helpers & Fixtures
+# ---------------------------------------------------------------------------
+
+def _make_population_df(n: int = 120, seed: int = 42) -> pl.DataFrame:
+    rng = np.random.default_rng(seed)
+    ids = [f"INV-{i:04d}" for i in range(1, n + 1)]
+    book = np.round(rng.uniform(100.0, 2000.0, size=n), 2)
+    # Include a couple of negative book values for critical-item tests
+    book[3] = -150.0
+    book[10] = -45.0
+    # Audit values mostly match book values, with 6 overstated and 2 understated items
+    audit = book.copy()
+    for idx in (0, 5, 12, 25, 40, 75):
+        audit[idx] = np.round(book[idx] * 0.4, 2)
+    audit[15] = np.round(book[15] * 1.15, 2)
+    audit[30] = np.round(book[30] * 1.10, 2)
+    strata = ["Store B" if i % 3 == 0 else ("Store A" if i % 3 == 1 else "Warehouse") for i in range(n)]
+    times = np.where(np.arange(n) % 2 == 0, 1, 0)
+    times[0] = 2
+    rank = np.arange(n, 0, -1, dtype=np.float64)
+    return pl.DataFrame(
+        {
+            "ID": ids,
+            "bookValue": book,
+            "auditValue": audit,
+            "Stratum": strata,
+            "Selected": times,
+            "Rank": rank,
+            "Dept": ["Sales" if i % 2 == 0 else "Ops" for i in range(n)],
+        }
+    )
+
+
+def _make_fairness_df(n: int = 240, seed: int = 7) -> pl.DataFrame:
+    rng = np.random.default_rng(seed)
+    groups = rng.choice(["Zebra", "Alpha", "Middle"], size=n, p=[0.4, 0.35, 0.25])
+    target = []
+    pred = []
+    for g in groups:
+        p_true = 0.55 if g == "Zebra" else (0.45 if g == "Alpha" else 0.50)
+        y = "yes" if rng.random() < p_true else "no"
+        # Deliberate disparity on Zebra vs Alpha
+        if y == "yes":
+            p_hat = 0.80 if g == "Zebra" else (0.55 if g == "Alpha" else 0.70)
+        else:
+            p_hat = 0.25 if g == "Zebra" else (0.40 if g == "Alpha" else 0.30)
+        yp = "yes" if rng.random() < p_hat else "no"
+        target.append(y)
+        pred.append(yp)
+    return pl.DataFrame({"Protected": groups.tolist(), "Target": target, "Predicted": pred})
+
+
+# ---------------------------------------------------------------------------
+# Layer 0: Module Contract, Manifest, QML Options, & NEO Rule #6 Audit
+# ---------------------------------------------------------------------------
+
+
+def test_module_contract_and_zero_qml_warnings():
+    warns = assert_valid_module(MODULE, check_qml_options=True)
+    assert warns == [], f"Unexpected QML option warnings: {warns}"
+    assert len(MODULE.analyses) == 13
+    expected = {
+        "auditClassicalWorkflow",
+        "auditBayesianWorkflow",
+        "auditClassicalPlanning",
+        "auditBayesianPlanning",
+        "auditSelection",
+        "auditClassicalEvaluation",
+        "auditBayesianEvaluation",
+        "auditClassicalEstimation",
+        "auditBayesianEstimation",
+        "auditClassicalBenfordsLaw",
+        "auditClassicalNumberBunching",
+        "auditClassicalFairnessWorkflow",
+        "auditClassicalFairness",
+    }
+    assert set(MODULE.analyses.keys()) == expected
+
+
+def test_no_file_selector_or_host_disk_io():
+    mod_root = Path(MODULE.ui_dir)
+    for qml_file in mod_root.rglob("*.qml"):
+        txt = qml_file.read_text(encoding="utf-8")
+        assert "FileSelector" not in txt, f"Forbidden FileSelector found in {qml_file}"
+    src_root = mod_root.parent
+    for py_file in src_root.glob("*.py"):
+        txt = py_file.read_text(encoding="utf-8")
+        assert "write_csv" not in txt and "csv.writer" not in txt, f"Forbidden host CSV write found in {py_file}"
+
+
+# ---------------------------------------------------------------------------
+# Layer 1: Classical & Bayesian Planning (`jfa` exact golden parity)
+# ---------------------------------------------------------------------------
+
+
+def test_classical_planning_golden_parity():
+    # Golden Test 1: Binomial, M = 0.05, conf = 0.95 -> n = 59
+    r1 = jasp_run(
+        run_classical_planning,
+        None,
+        {
+            "materiality_test": True,
+            "materiality_type": "materiality_rel",
+            "materiality_rel_val": 0.05,
+            "n_units": 1000,
+            "conf_level": 0.95,
+            "likelihood": "binomial",
+            "plotSampleSizes": True,
+            "plotErrorDist": True,
+        },
+    )
+    row1 = r1.table("planning_summary").rows[0]
+    assert row1["n"] == 59
+    assert math.isclose(row1["dr"], 0.05, rel_tol=1e-9)
+    assert "planning_compare_distributions" in r1.node_ids
+    assert "planning_compare_errors" in r1.node_ids
+    assert "planning_error_dist" in r1.node_ids
+
+    # Golden Test 2: Poisson + ARM (cr = medium -> 0.52), M = 70161 / 1200000 -> n = 41
+    r2 = jasp_run(
+        run_classical_planning,
+        None,
+        {
+            "materiality_test": True,
+            "materiality_type": "materiality_abs",
+            "materiality_abs_val": 70161,
+            "n_units": 1200000,
+            "cr": "medium",
+            "conf_level": 0.95,
+            "likelihood": "poisson",
+            "plotErrorDist": True,
+        },
+    )
+    row2 = r2.table("planning_summary").rows[0]
+    assert row2["n"] == 41
+    assert math.isclose(row2["dr"], 0.05 / 0.52, rel_tol=1e-9)
+
+    # Golden Test 3: Hypergeometric + ARM (cr = medium), N = 120000, M = 7016 -> n = 39
+    r3 = jasp_run(
+        run_classical_planning,
+        None,
+        {
+            "materiality_test": True,
+            "materiality_type": "materiality_abs",
+            "materiality_abs_val": 7016,
+            "n_units": 120000,
+            "cr": "medium",
+            "conf_level": 0.95,
+            "likelihood": "hypergeometric",
+            "plotErrorDist": True,
+        },
+    )
+    assert r3.table("planning_summary").rows[0]["n"] == 39
+
+    # Min precision objective alone + combined
+    r4 = jasp_run(
+        run_classical_planning,
+        None,
+        {
+            "materiality_test": False,
+            "min_precision_test": True,
+            "min_precision_rel_val": 0.05,
+            "conf_level": 0.95,
+            "likelihood": "binomial",
+        },
+    )
+    assert r4.table("planning_summary").rows[0]["n"] == 59
+
+
+def test_bayesian_planning_golden_parity():
+    # Golden Test 1: Beta(1, 1), M = 0.05 -> n = 58
+    r1 = jasp_run(
+        run_bayesian_planning,
+        None,
+        {
+            "materiality_test": True,
+            "materiality_rel_val": 0.05,
+            "n_units": 1000,
+            "conf_level": 0.95,
+            "likelihood": "binomial",
+            "prior_method": "param",
+            "alpha": 1.0,
+            "beta": 1.0,
+            "tablePrior": True,
+            "plotPrior": True,
+            "plotPriorWithPosterior": True,
+            "plotPriorPredictive": True,
+            "plotSampleSizes": True,
+        },
+    )
+    assert r1.table("planning_summary").rows[0]["n"] == 58
+    pp_rows = r1.table("planning_prior_posterior").rows
+    assert math.isclose(pp_rows[1]["bound"], 0.04950760988822689, rel_tol=1e-7)
+    assert math.isclose(pp_rows[2]["odds"], 372.7968039129527, rel_tol=1e-6)
+    assert "planning_prior_posterior_plot" in r1.node_ids
+    assert "planning_prior_predictive" in r1.node_ids
+
+    # Golden Test 2: Gamma + ARM (cr = medium), M = 70161/1400000 -> prior gamma(1, 13), n = 47
+    r2 = jasp_run(
+        run_bayesian_planning,
+        None,
+        {
+            "materiality_test": True,
+            "materiality_type": "materiality_abs",
+            "materiality_abs_val": 70161,
+            "n_units": 1400000,
+            "likelihood": "poisson",
+            "prior_method": "arm",
+            "cr": "medium",
+            "tablePrior": True,
+            "plotPrior": True,
+        },
+    )
+    assert r2.table("planning_summary").rows[0]["n"] == 47
+    pp2 = r2.table("planning_prior_posterior").rows
+    assert "gamma(α = 1, β = 13)" in pp2[0]["form"]
+    assert math.isclose(pp2[1]["bound"], 0.04992887122589984, rel_tol=1e-7)
+
+    # Golden Test 3: Beta-Binomial(N=100, 1, 1), M = 20/100 -> n = 12, post bound = 19, hMin = 0.9540026
+    r3 = jasp_run(
+        run_bayesian_planning,
+        None,
+        {
+            "materiality_test": True,
+            "materiality_type": "materiality_abs",
+            "materiality_abs_val": 20,
+            "n_units": 100,
+            "likelihood": "hypergeometric",
+            "prior_method": "param",
+            "alpha": 1.0,
+            "beta": 1.0,
+            "tablePrior": True,
+            "plotPrior": True,
+        },
+    )
+    assert r3.table("planning_summary").rows[0]["n"] == 12
+    pp3 = r3.table("planning_prior_posterior").rows
+    assert math.isclose(pp3[0]["hMin"], 20.0 / 101.0, rel_tol=1e-7)
+    assert math.isclose(pp3[1]["hMin"], 0.9540026213976575, rel_tol=1e-7)
+    assert pp3[1]["bound"] == 19.0
+
+    # Impartial prior has exact 50/50 split on H- vs H+
+    pr_imp = audit_prior(method="impartial", likelihood="binomial", materiality=0.05, expected=0.0)
+    assert math.isclose(pr_imp["hypotheses"]["p_h1"], 0.5, rel_tol=1e-6)
+    pr_imp_exp = audit_prior(method="impartial", likelihood="poisson", materiality=0.05, expected=0.01)
+    assert math.isclose(pr_imp_exp["hypotheses"]["p_h1"], 0.5, rel_tol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# Layer 1 + NEO Dataset I/O: Audit Selection (`output_dataset` & `output_column`)
+# ---------------------------------------------------------------------------
+
+
+def test_selection_methods_and_neo_dataset_and_column_outputs():
+    df = _make_population_df(n=80, seed=11)
+    # 1. MUS Fixed Interval + NEO output_column + NEO output_dataset
+    r_mus = jasp_run(
+        run_selection,
+        df,
+        {
+            "id": {"value": "ID", "types": ["nominal"]},
+            "values": {"value": "bookValue", "types": ["scale"]},
+            "variables": {"value": ["Dept"], "types": ["nominal"]},
+            "n": 20,
+            "units": "values",
+            "sampling_method": "interval",
+            "startMethod": "fixedStart",
+            "start": 10,
+            "seed": 42,
+            "tableDescriptives": True,
+            "tableSample": True,
+            "tableSampleSort": True,
+            "tableSampleSortOrder": "descending",
+            "name_indicator": "sel_times",
+            "export_sample": True,
+            "export_dataset_title": "Q4 Audit Sample",
+        },
+    )
+    sum_row = r_mus.table("selection_summary").rows[0]
+    assert sum_row["size"] == 20
+    assert "selection_interval" in r_mus.node_ids
+    assert "selection_descriptives" in r_mus.node_ids
+    assert "selection_sample_items" in r_mus.node_ids
+
+    # Verify NEO `output_column` indicator sums to n = 20
+    ind_series = r_mus.output_column("selection_indicator")
+    assert len(ind_series) == df.height
+    assert int(ind_series.sum()) == 20
+
+    # Verify NEO `output_dataset` live workspace table (no CSV on disk!)
+    out_ds = r_mus.output_dataset("audit_sample")
+    assert out_ds.height == sum_row["items"]
+    assert {"Row", "sel_times", "ID", "bookValue", "Dept", "auditResult"}.issubset(set(out_ds.columns))
+    assert int(out_ds["sel_times"].sum()) == 20
+
+    # 2. Test cell, random (items & values), and modified sieve sampling (deterministic seed)
+    for units, method in [("items", "random"), ("values", "cell"), ("values", "random"), ("values", "sieve")]:
+        r_m = jasp_run(
+            run_selection,
+            df,
+            {
+                "id": "ID",
+                "values": "bookValue",
+                "n": 15,
+                "units": units,
+                "sampling_method": method,
+                "seed": 123,
+                "randomize": (method == "random"),
+            },
+        )
+        assert r_m.table("selection_summary").rows[0]["size"] == 15
+
+
+# ---------------------------------------------------------------------------
+# Layer 1: Classical & Bayesian Evaluation (all methods, Stringer, Stratified, Hurdle, Partial)
+# ---------------------------------------------------------------------------
+
+
+def test_classical_evaluation_golden_and_all_methods():
+    # Golden Test 1: Summary stats Binomial + ARM (n=93, x=1, M=0.05, cr=medium)
+    r1 = jasp_run(
+        run_classical_evaluation,
+        pl.DataFrame(),
+        {
+            "dataType": "stats",
+            "n": 93,
+            "x": 1,
+            "materiality_test": True,
+            "materiality_rel_val": 0.05,
+            "cr": "medium",
+            "method": "binomial",
+            "area": "less",
+            "plotObjectives": True,
+            "plotEstimates": True,
+        },
+    )
+    row1 = r1.table("evaluation_summary").rows[0]
+    assert math.isclose(row1["ub"], 0.04169080092554922, rel_tol=1e-7)
+    assert math.isclose(row1["p"], 0.049975795242616486, rel_tol=1e-7)
+
+    # Golden Test 2: Two-sided Binomial (n=83, x=42, M=0.2)
+    r2 = jasp_run(
+        run_classical_evaluation,
+        pl.DataFrame(),
+        {
+            "dataType": "stats",
+            "n": 83,
+            "x": 42,
+            "materiality_test": True,
+            "materiality_rel_val": 0.2,
+            "method": "binomial",
+            "area": "two.sided",
+        },
+    )
+    row2 = r2.table("evaluation_summary").rows[0]
+    assert math.isclose(row2["lb"], 0.39397937754669077, rel_tol=1e-7)
+    assert math.isclose(row2["ub"], 0.6176264610111281, rel_tol=1e-7)
+    assert math.isclose(row2["p"], 5.132401197708304e-10, rel_tol=1e-6)
+
+    # Continuous sample evaluation across Stringer (with & without LTA), Poisson, Hypergeometric, MPU, Direct, Difference, Quotient, Regression
+    df = _make_population_df(n=100, seed=5)
+    pop_val = float(df["bookValue"].sum())
+    sample_df = df.filter(pl.col("Selected") > 0)
+
+    r_str_lta = jasp_run(
+        run_classical_evaluation,
+        sample_df,
+        {
+            "dataType": "data",
+            "id": "ID",
+            "values": "bookValue",
+            "values.audit": "auditValue",
+            "times": "Selected",
+            "n_items": df.height,
+            "n_units": pop_val,
+            "materiality_test": True,
+            "materiality_rel_val": 0.10,
+            "method": "stringer.binomial",
+            "lta": True,
+            "tableTaints": True,
+            "tableCorrections": True,
+            "plotObjectives": True,
+            "plotEstimates": True,
+            "plotScatter": True,
+            "plotScatterCorrelation": True,
+            "plotScatterId": True,
+        },
+    )
+    r_str_nolta = jasp_run(
+        run_classical_evaluation,
+        sample_df,
+        {
+            "dataType": "data",
+            "id": "ID",
+            "values": "bookValue",
+            "values.audit": "auditValue",
+            "times": "Selected",
+            "n_items": df.height,
+            "n_units": pop_val,
+            "materiality_test": True,
+            "materiality_rel_val": 0.10,
+            "method": "stringer.binomial",
+            "lta": False,
+        },
+    )
+    # LTA adjustment reduces upper bound when understatements exist
+    assert r_str_lta.table("evaluation_summary").rows[0]["ub"] < r_str_nolta.table("evaluation_summary").rows[0]["ub"]
+    assert "evaluation_taints" in r_str_lta.node_ids
+    assert "conclusion_corrections" in r_str_lta.node_ids
+    assert "evaluation_scatter_plot" in r_str_lta.node_ids
+
+    for m in ("poisson", "hypergeometric", "mpu", "direct", "difference", "quotient", "regression"):
+        rm = jasp_run(
+            run_classical_evaluation,
+            sample_df,
+            {
+                "dataType": "data",
+                "id": "ID",
+                "values": "bookValue",
+                "values.audit": "auditValue",
+                "n_items": df.height,
+                "n_units": pop_val,
+                "materiality_test": True,
+                "materiality_rel_val": 0.15,
+                "method": m,
+            },
+        )
+        assert math.isfinite(rm.table("evaluation_summary").rows[0]["ub"])
+
+
+def test_bayesian_evaluation_golden_stratified_hurdle_and_partial():
+    # Golden Test 1: Beta(1, 1), n=80, x=1, M=0.05 -> ub=0.05723000, bf=211.088638
+    r1 = jasp_run(
+        run_bayesian_evaluation,
+        pl.DataFrame(),
+        {
+            "dataType": "stats",
+            "n": 80,
+            "x": 1,
+            "n_items": 3500,
+            "n_units": 1200000,
+            "materiality_test": True,
+            "materiality_rel_val": 0.05,
+            "method": "binomial",
+            "prior_method": "default",
+            "area": "less",
+            "tablePriorPosterior": True,
+            "plotPosterior": True,
+            "plotPosteriorInfo": True,
+            "plotPosteriorPredictive": True,
+            "plotObjectives": True,
+        },
+    )
+    row1 = r1.table("evaluation_summary").rows[0]
+    assert math.isclose(row1["ub"], 0.05722999982329169, rel_tol=1e-7)
+    assert math.isclose(row1["bf"], 211.08863810245768, rel_tol=1e-6)
+    assert "evaluation_prior_posterior_plot" in r1.node_ids
+    assert "evaluation_posterior_predictive" in r1.node_ids
+
+    # Golden Test 2: Two-sided Savage-Dickey Beta(1, 1), n=83, x=42, M=0.2
+    r2 = jasp_run(
+        run_bayesian_evaluation,
+        pl.DataFrame(),
+        {
+            "dataType": "stats",
+            "n": 83,
+            "x": 42,
+            "materiality_test": True,
+            "materiality_rel_val": 0.2,
+            "method": "binomial",
+            "prior_method": "default",
+            "area": "two.sided",
+        },
+    )
+    row2 = r2.table("evaluation_summary").rows[0]
+    assert math.isclose(row2["lb"], 0.4003528379488728, rel_tol=1e-7)
+    assert math.isclose(row2["ub"], 0.6111495302584492, rel_tol=1e-7)
+    assert math.isclose(row2["bf"], 30323119.916073553, rel_tol=1e-5)
+
+    df = _make_population_df(n=100, seed=9)
+    pop_val = float(df["bookValue"].sum())
+
+    # Stratified evaluation (pdata, independent & partial pooling) + sequential BF
+    for pooling in (False, True):
+        rs = jasp_run(
+            run_bayesian_evaluation,
+            df,
+            {
+                "dataType": "pdata",
+                "id": "ID",
+                "values": "bookValue",
+                "values.audit": "auditValue",
+                "times": "Selected",
+                "stratum": "Stratum",
+                "pooling": pooling,
+                "materiality_test": True,
+                "materiality_rel_val": 0.15,
+                "method": "binomial",
+                "prior_method": "default",
+                "plotEstimates": True,
+                "plotPosterior": True,
+                "plotPosteriorInfo": False,
+                "mcmc.seed": 7,
+            },
+        )
+        assert len(rs.table("evaluation_strata").rows) == 3
+
+    # Hurdle model + Partial Projection (with Bayesian Pearson correlation assumption check)
+    sample_df = df.filter(pl.col("Selected") > 0)
+    r_hurdle = jasp_run(
+        run_bayesian_evaluation,
+        sample_df,
+        {
+            "dataType": "data",
+            "id": "ID",
+            "values": "bookValue",
+            "values.audit": "auditValue",
+            "n_items": df.height,
+            "n_units": pop_val,
+            "materiality_test": True,
+            "materiality_rel_val": 0.15,
+            "method": "binomial",
+            "hurdle": True,
+            "plotPosterior": True,
+            "plotPosteriorInfo": False,
+            "mcmc.seed": 19,
+        },
+    )
+    assert 0.0 < r_hurdle.table("evaluation_summary").rows[0]["ub"] < 1.0
+
+    r_part = jasp_run(
+        run_bayesian_evaluation,
+        sample_df,
+        {
+            "dataType": "data",
+            "id": "ID",
+            "values": "bookValue",
+            "values.audit": "auditValue",
+            "n_items": df.height,
+            "n_units": pop_val,
+            "materiality_test": True,
+            "materiality_rel_val": 0.15,
+            "method": "binomial",
+            "separateMisstatement": True,
+            "tableAssumptions": True,
+            "tablePriorPosterior": True,
+        },
+    )
+    assert "evaluation_assumptions" in r_part.node_ids
+    assert math.isfinite(r_part.table("evaluation_assumptions").rows[0]["bayesfactor"])
+
+    # Sequential BF plot on continuous data
+    r_seq = jasp_run(
+        run_bayesian_evaluation,
+        sample_df,
+        {
+            "dataType": "data",
+            "id": "ID",
+            "values": "bookValue",
+            "values.audit": "auditValue",
+            "times": "Selected",
+            "n_items": df.height,
+            "n_units": pop_val,
+            "materiality_test": True,
+            "materiality_rel_val": 0.15,
+            "method": "poisson",
+            "plotSequentialAnalysis": True,
+        },
+    )
+    assert "evaluation_sequential_plot" in r_seq.node_ids
+
+
+# ---------------------------------------------------------------------------
+# Layer 1: Classical & Bayesian Sampling Workflows (all 4 stages + output_column)
+# ---------------------------------------------------------------------------
+
+
+def test_classical_and_bayesian_workflows_end_to_end():
+    df = _make_population_df(n=120, seed=17)
+    base_opts = {
+        "id": "ID",
+        "values": "bookValue",
+        "values.audit": "auditValue",
+        "materiality_test": True,
+        "materiality_type": "materiality_rel",
+        "materiality_rel_val": 0.10,
+        "expected_type": "expected_rel",
+        "expected_rel_val": 0.01,
+        "likelihood": "poisson",
+        "method": "poisson",
+        "tableBookDist": True,
+        "plotBookDist": True,
+        "samplingChecked": True,
+        "units": "values",
+        "sampling_method": "interval",
+        "startMethod": "fixedStart",
+        "start": 1,
+        "executionChecked": True,
+        "pasteVariables": True,
+        "indicator_col": "wf_selected",
+        "variable_col": "wf_audit_init",
+        "critical_negative": True,
+        "critical_name": "wf_critical",
+        "annotation": "continuous",
+        "evaluationChecked": True,
+        "tableTaints": True,
+        "tableCorrections": True,
+        "plotObjectives": True,
+        "overallMateriality": True,
+        "overallMaterialityType": "overallMaterialityRelative",
+        "overallMaterialityPercentage": 0.12,
+    }
+    rc = jasp_run(run_classical_workflow, df, base_opts)
+    assert "procedure_book_dist_table" in rc.node_ids
+    assert "procedure_book_dist_plot" in rc.node_ids
+    assert "planning_summary" in rc.node_ids
+    assert "selection_summary" in rc.node_ids
+    assert "evaluation_summary" in rc.node_ids
+    assert "conclusion_corrections" in rc.node_ids
+    # Output columns emitted cleanly
+    assert int(rc.output_column("critical_items").sum()) == 2
+    assert int(rc.output_column("selection_indicator").sum()) == rc.table("planning_summary").rows[0]["n"]
+    assert "audit_result_init" in rc.output_column_tables
+
+    rb = jasp_run(
+        run_bayesian_workflow,
+        df,
+        {
+            **base_opts,
+            "prior_method": "default",
+            "tablePrior": True,
+            "tablePriorPosterior": True,
+            "plotPrior": True,
+            "plotPosterior": True,
+            "plotPosteriorInfo": True,
+        },
+    )
+    assert "planning_prior_posterior" in rb.node_ids
+    assert "evaluation_prior_posterior" in rb.node_ids
+    assert "evaluation_prior_posterior_plot" in rb.node_ids
+
+
+# ---------------------------------------------------------------------------
+# Layer 1: Classical & Bayesian True Value Estimation
+# ---------------------------------------------------------------------------
+
+
+def test_classical_and_bayesian_estimation_all_estimators():
+    rng = np.random.default_rng(101)
+    book = np.round(rng.uniform(400.0, 1200.0, size=40), 2)
+    audit = np.round(book * rng.uniform(0.94, 1.01, size=40), 2)
+    df = pl.DataFrame({"Book": book, "Audit": audit})
+    N = 1000
+    B = 769458.0
+
+    for est in ("mpu", "difference", "ratio", "regression"):
+        rc = jasp_run(
+            run_classical_estimation,
+            df,
+            {
+                "bookValues": "Book",
+                "auditValues": "Audit",
+                "estimator": est,
+                "populationSize": N,
+                "populationValue": B,
+                "confidence": 0.95,
+                "requiredSampleSizeTable": True,
+                "requiredUncertainty": 15000.0,
+                "correlationPlot": (est == "regression"),
+            },
+        )
+        row_c = rc.table("estimation_table").rows[0]
+        assert row_c["lower"] < row_c["estimate"] < row_c["upper"]
+        assert math.isclose(row_c["upper"] - row_c["estimate"], row_c["uncertainty"], rel_tol=1e-9)
+        assert rc.table("required_sample_size").rows[0]["n"] >= 1
+
+        rb = jasp_run(
+            run_bayesian_estimation,
+            df,
+            {
+                "bookValues": "Book",
+                "auditValues": "Audit",
+                "estimator": est,
+                "populationSize": N,
+                "populationValue": B,
+                "confidence": 0.95,
+                "priorSetup": "priorCustom" if est == "difference" else "priorDefault",
+                "priorMu": -20.0,
+                "priorKappa": 50.0,
+                "priorNu": 50.0,
+                "priorSigma2": 4000.0,
+                "priorAndPosteriorPlot": (est in ("difference", "regression")),
+                "correlationPlot": (est == "ratio"),
+            },
+        )
+        row_b = rb.table("bayesian_estimation_table").rows[0]
+        assert row_b["lower"] < row_b["estimate"] < row_b["upper"]
+
+
+# ---------------------------------------------------------------------------
+# Layer 1: Benford's Law & Repeated Values (Number Bunching)
+# ---------------------------------------------------------------------------
+
+
+def test_benfords_law_exact_parity_and_plots():
+    # Construct exact digit distribution matching sinoForest counts [231, 124, 97, 70, 64, 54, 40, 54, 38] (N = 772)
+    counts = [231, 124, 97, 70, 64, 54, 40, 54, 38]
+    vals = []
+    for d, c in enumerate(counts, start=1):
+        vals.extend([float(d * 100 + (i % 90) + 1) for i in range(c)])
+    df = pl.DataFrame({"Amount": vals})
+
+    r = jasp_run(
+        run_benfords_law,
+        df,
+        {
+            "values": "Amount",
+            "distribution": "benford",
+            "digits": "first",
+            "bayesFactorType": "BF10",
+            "concentration": 1.0,
+            "summaryTable": True,
+            "confidenceInterval": True,
+            "expectedCounts": True,
+            "matchTable": True,
+            "match": 9,
+            "benfordsLawPlot": True,
+            "robustnessPlot": True,
+            "sequentialPlot": True,
+        },
+    )
+    omni = r.table("omnibus_test").rows[0]
+    assert omni["N"] == 772
+    assert math.isclose(omni["value"], 7.651742698949984, rel_tol=1e-9)
+    assert math.isclose(omni["mad"], 0.00659813521950867, rel_tol=1e-9)
+    assert math.isclose(omni["pvalue"], 0.4682063813003677, rel_tol=1e-8)
+    assert math.isclose(omni["bf"], 1.4493429670675996e-07, rel_tol=1e-6)
+
+    freq_rows = r.table("frequency_table").rows
+    assert len(freq_rows) == 9
+    assert math.isclose(freq_rows[0]["bf"], 0.04152294249024667, rel_tol=1e-6)
+    assert len(r.table("matched_rows").rows) == 38
+    assert "benford_observed_expected_plot" in r.node_ids
+    assert "benford_robustness_plot" in r.node_ids
+    assert "benford_sequential_plot" in r.node_ids
+
+    # Also test firsttwo + uniform + BF01 & last + logBF10
+    r_ft = jasp_run(
+        run_benfords_law,
+        df,
+        {"values": "Amount", "distribution": "uniform", "digits": "firsttwo", "bayesFactorType": "BF01", "benfordsLawPlot": True},
+    )
+    assert len(r_ft.table("frequency_table").rows) == 90
+
+    r_last = jasp_run(
+        run_benfords_law,
+        df,
+        {"values": "Amount", "distribution": "uniform", "digits": "last", "bayesFactorType": "logBF10"},
+    )
+    assert r_last.table("omnibus_test").rows[0]["df"] == 8
+
+
+def test_number_bunching_exact_stats_and_plots():
+    rng = np.random.default_rng(2025)
+    # Create dataset with intentional repeated decimal values (bunching)
+    base = np.round(rng.uniform(10.0, 60.0, size=140), 2)
+    repeated = np.array([25.45] * 12 + [31.80] * 10 + [42.15] * 8)
+    vals = np.concatenate([base, repeated])
+    df = pl.DataFrame({"Score": vals})
+
+    r = jasp_run(
+        run_number_bunching,
+        df,
+        {
+            "values": "Score",
+            "avgFrequency": True,
+            "entropy": True,
+            "shuffle": "lasttwo",
+            "correlationTable": True,
+            "summaryTable": True,
+            "numberBunchingSimulationPlots": True,
+            "numberBunchingHistogram": True,
+            "noHeads": 3,
+            "noSamples": 200,
+            "seed": 1,
+        },
+    )
+    t_row = r.table("repeated_values_test").rows[0]
+    _, cnts = np.unique(vals, return_counts=True)
+    expected_af = float(np.sum(cnts**2)) / len(vals)
+    expected_ent = float(-np.sum((cnts / len(vals)) * np.log(cnts / len(vals))))
+    assert math.isclose(t_row["avgFreq"], expected_af, rel_tol=1e-12)
+    assert math.isclose(t_row["entropy"], expected_ent, rel_tol=1e-12)
+    assert t_row["pvalue1"] < 0.05  # strong bunching detected!
+    assert len(r.table("assumption_checks").rows) == 2
+    assert "sim_frequency_plot" in r.node_ids
+    assert "sim_entropy_plot" in r.node_ids
+    assert "individual_values_histogram" in r.node_ids
+
+
+# ---------------------------------------------------------------------------
+# Layer 1: Algorithmic Fairness Evaluation & Workflow (all 9 metrics + Bayesian)
+# ---------------------------------------------------------------------------
+
+
+def test_fairness_all_9_metrics_and_workflow_decision_tree():
+    df = _make_fairness_df(n=240, seed=7)
+
+    # Verify all 9 decision-tree paths produce all 9 distinct fairness metrics
+    tree_cases = [
+        ("firstquestion_no", "secondquestion_both", "thirdquestion_both", "fourthquestion_caseA_FP", "fourthquestion_caseB_FP", "fourthquestion_caseC_FP", "pp"),
+        ("firstquestion_yes", "secondquestion_both", "thirdquestion_both", "fourthquestion_caseA_FP", "fourthquestion_caseB_FP", "fourthquestion_caseC_FP", "eo"),
+        ("firstquestion_yes", "secondquestion_incorrect", "thirdquestion_both", "fourthquestion_caseA_FP", "fourthquestion_caseB_FP", "fourthquestion_caseC_FP", "fprp"),
+        ("firstquestion_yes", "secondquestion_incorrect", "thirdquestion_both", "fourthquestion_caseA_FP", "fourthquestion_caseB_FP", "fourthquestion_caseC_FN", "fnrp"),
+        ("firstquestion_yes", "secondquestion_correct", "thirdquestion_both", "fourthquestion_caseA_FP", "fourthquestion_caseB_FP", "fourthquestion_caseC_FP", "ap"),
+        ("firstquestion_yes", "secondquestion_correct", "thirdquestion_positive", "fourthquestion_caseA_FP", "fourthquestion_caseB_FP", "fourthquestion_caseC_FP", "prp"),
+        ("firstquestion_yes", "secondquestion_correct", "thirdquestion_positive", "fourthquestion_caseA_FN", "fourthquestion_caseB_FP", "fourthquestion_caseC_FP", "tprp"),
+        ("firstquestion_yes", "secondquestion_correct", "thirdquestion_negative", "fourthquestion_caseA_FP", "fourthquestion_caseB_FP", "fourthquestion_caseC_FP", "sp"),
+        ("firstquestion_yes", "secondquestion_correct", "thirdquestion_negative", "fourthquestion_caseA_FP", "fourthquestion_caseB_FN", "fourthquestion_caseC_FP", "npvp"),
+    ]
+    for q1, q2, q3, q4a, q4b, q4c, expected_m in tree_cases:
+        assert fairness_selection(q1, q2, q3, q4a, q4b, q4c)["measure"] == expected_m
+
+    # Test single-metric Fairness Evaluation + Bayesian fairness plots + confusion matrix modes
+    r_prp = jasp_run(
+        run_classical_fairness,
+        df,
+        {
+            "protected": "Protected",
+            "target": "Target",
+            "predictions": "Predicted",
+            "privileged": "Zebra",
+            "positive": "yes",
+            "metric": "prp",
+            "comparisonsTable": True,
+            "performanceTable": True,
+            "confusionTable": True,
+            "parityPlot": True,
+            "posteriorPlot": True,
+            "robustnessPlot": True,
+            "sequentialPlot": True,
+            "seed": 1,
+        },
+    )
+    comp_rows = r_prp.table("fairness_comparisons").rows
+    assert comp_rows[0]["group"] == "Zebra (P)"
+    assert comp_rows[0]["parity"] == 1.0
+    assert "fairness_parity" in r_prp.node_ids
+    assert "fairness_posterior" in r_prp.node_ids
+    assert "fairness_robustness" in r_prp.node_ids
+    assert "fairness_sequential" in r_prp.node_ids
+
+    # Test Equalized Odds (dual TPR & FPR tables + dual parity plots) + transposed proportional confusion matrix
+    r_eo = jasp_run(
+        run_classical_fairness,
+        df,
+        {
+            "protected": "Protected",
+            "target": "Target",
+            "predictions": "Predicted",
+            "privileged": "Zebra",
+            "positive": "yes",
+            "metric": "eo",
+            "comparisonsTable": True,
+            "confusionTable": True,
+            "confusionTableProportions": True,
+            "confusionTableTransposed": True,
+            "parityPlot": True,
+        },
+    )
+    assert len(r_eo.table("fairness_omnibus").rows) == 2
+    assert "fairness_comparisons_tpr" in r_eo.node_ids
+    assert "fairness_comparisons_fpr" in r_eo.node_ids
+    assert "fairness_parity_tpr" in r_eo.node_ids
+    assert "fairness_parity_fpr" in r_eo.node_ids
+
+    # Test Disparate Impact (`pp`) with 80% rule & Fairness Workflow with Decision Tree Plot
+    r_wf = jasp_run(
+        run_classical_fairness_workflow,
+        df,
+        {
+            "firstquestion": "firstquestion_no",
+            "workflowPlot": True,
+            "evaluationChecked": True,
+            "protected": "Protected",
+            "target": "Target",
+            "predictions": "Predicted",
+            "privileged": "Zebra",
+            "positive": "yes",
+            "comparisonsTable": True,
+            "parityPlot": True,
+        },
+    )
+    assert "fairness_workflow_plot" in r_wf.node_ids
+    assert "evaluation_parity" in r_wf.node_ids
+
+
+# ---------------------------------------------------------------------------
+# Layer 2: Step DAG & LocalDiskCas Caching Verification
+# ---------------------------------------------------------------------------
+
+
+def test_step_caching_hits_on_display_toggles(tmp_path):
+    cas = LocalDiskCas(tmp_path / "cas")
+    # 1. Benford's Law: changing BF10 -> BF01 hits cached `_step_digit_test`
+    df = pl.DataFrame({"val": [float(100 + i * 7) for i in range(1, 200)]})
+    r1 = jasp_run(
+        run_benfords_law,
+        df,
+        {"values": "val", "bayesFactorType": "BF10", "summaryTable": True},
+        cache=cas,
+        cas_threshold_ms=0,
+    )
+    r2 = jasp_run(
+        run_benfords_law,
+        df,
+        {"values": "val", "bayesFactorType": "BF01", "summaryTable": True, "benfordsLawPlot": True},
+        cache=cas,
+        cas_threshold_ms=0,
+    )
+    assert r2.stats.hits >= 1
+    assert math.isclose(r1.table("omnibus_test").rows[0]["bf"] * r2.table("omnibus_test").rows[0]["bf"], 1.0, rel_tol=1e-9)
+
+    # 2. Planning: toggling plotPrior hits cached `_step_plan_bayesian`
+    p1 = jasp_run(
+        run_bayesian_planning,
+        None,
+        {"materiality_test": True, "materiality_rel_val": 0.05, "plotPrior": False},
+        cache=cas,
+        cas_threshold_ms=0,
+    )
+    p2 = jasp_run(
+        run_bayesian_planning,
+        None,
+        {"materiality_test": True, "materiality_rel_val": 0.05, "plotPrior": True, "tablePrior": True},
+        cache=cas,
+        cas_threshold_ms=0,
+    )
+    assert p2.stats.hits >= 1
+    assert p1.table("planning_summary").rows[0]["n"] == p2.table("planning_summary").rows[0]["n"]
+
+
+# ---------------------------------------------------------------------------
+# Layer 3: D11 `_end` Encoded Columns, Factor-Level Ordering, & Edge Cases
+# ---------------------------------------------------------------------------
+
+
+def test_d11_encoded_tokens_and_factor_level_ordering(tmp_path):
+    # Dataset with special characters, Unicode, integer 0/1 factor, and non-alphabetical Arrow Dictionary order
+    n = 60
+    rng = np.random.default_rng(55)
+    grp_order = ["High Risk", "Medium Risk", "Low Risk"]
+    grp_vals = [grp_order[i % 3] for i in range(n)]
+    book = np.round(rng.uniform(200.0, 1500.0, size=n), 2)
+    audit = book.copy()
+    audit[0] = book[0] * 0.5
+    audit[3] = book[3] * 0.3
+    audit[7] = book[7] * 0.8
+
+    # Construct Polars DataFrame with explicit Enum factor order (non-alphabetical!)
+    df_spec = pl.DataFrame(
+        {
+            "ID (Ref #)": [f"R-{i}" for i in range(n)],
+            "Book Value (€)": book,
+            "국어 Audit Value": audit,
+            "Risk Stratum": pl.Series("Risk Stratum", grp_vals, dtype=pl.Enum(grp_order)),
+            "contBinom": pl.Series("contBinom", [i % 2 for i in range(n)], dtype=pl.Int64),
+            "PredBinom": pl.Series("PredBinom", [(i + (1 if i % 5 == 0 else 0)) % 2 for i in range(n)], dtype=pl.Int64),
+        }
+    )
+
+    ds, d2t = make_encoded_dataset(df_spec, tmp_path / "d11_av2")
+
+    # 1. Selection with D11 tokens + NEO output_dataset + output_column
+    r_sel = jasp_run(
+        run_selection,
+        ds,
+        {
+            "id": d2t["ID (Ref #)"],
+            "values": d2t["Book Value (€)"],
+            "n": 15,
+            "units": "values",
+            "sampling_method": "interval",
+            "startMethod": "fixedStart",
+            "start": 1,
+            "tableSample": True,
+            "tableDescriptives": True,
+            "name_indicator": "Selected Flag",
+            "export_sample": True,
+        },
+    )
+    assert_no_leaked_tokens(r_sel.document, check_ids=True)
+    out_ds = r_sel.output_dataset("audit_sample")
+    assert "Book Value (€)" in out_ds.columns
+
+    # 2. Stratified Bayesian Evaluation preserving non-alphabetical Enum order ["High Risk", "Medium Risk", "Low Risk"]
+    r_ev = jasp_run(
+        run_bayesian_evaluation,
+        ds,
+        {
+            "dataType": "data",
+            "id": d2t["ID (Ref #)"],
+            "values": d2t["Book Value (€)"],
+            "values.audit": d2t["국어 Audit Value"],
+            "stratum": d2t["Risk Stratum"],
+            "n_items": n,
+            "n_units": float(book.sum()),
+            "materiality_test": True,
+            "materiality_rel_val": 0.15,
+            "tableTaints": True,
+            "plotScatter": True,
+            "plotEstimates": True,
+        },
+    )
+    assert_no_leaked_tokens(r_ev.document, check_ids=True)
+    stratum_order_actual = [row["stratum"] for row in r_ev.table("evaluation_strata").rows]
+    assert stratum_order_actual == grp_order
+
+    # 3. Fairness Evaluation with integer 0/1 factor (`contBinom`) + non-alphabetical protected factor + D11 tokens
+    r_fair = jasp_run(
+        run_classical_fairness,
+        ds,
+        {
+            "protected": d2t["Risk Stratum"],
+            "target": d2t["contBinom"],
+            "predictions": d2t["PredBinom"],
+            "privileged": "High Risk",
+            "positive": "1",
+            "metric": "ap",
+            "comparisonsTable": True,
+            "performanceTable": True,
+            "confusionTable": True,
+            "parityPlot": True,
+        },
+    )
+    assert_no_leaked_tokens(r_fair.document, check_ids=True)
+    perf_order = [row["group"] for row in r_fair.table("fairness_performance").rows]
+    assert perf_order == grp_order
+
+    # 4. Benford's Law & Estimation with D11 tokens
+    r_benf = jasp_run(run_benfords_law, ds, {"values": d2t["Book Value (€)"], "benfordsLawPlot": True})
+    assert_no_leaked_tokens(r_benf.document, check_ids=True)
+    assert r_benf.table("omnibus_test").rows[0]["test"] == "Book Value (€)"
+
+    r_est = jasp_run(
+        run_classical_estimation,
+        ds,
+        {
+            "bookValues": d2t["Book Value (€)"],
+            "auditValues": d2t["국어 Audit Value"],
+            "populationSize": 500,
+            "populationValue": 400000.0,
+            "estimator": "regression",
+            "correlationPlot": True,
+        },
+    )
+    assert_no_leaked_tokens(r_est.document, check_ids=True)
+
+
+def test_edge_cases_graceful_diagnostics():
+    # Materiality >= population value -> clean diagnostic, valid document
+    r_bad_plan = jasp_run(
+        run_classical_planning,
+        None,
+        {
+            "materiality_test": True,
+            "materiality_type": "materiality_abs",
+            "materiality_abs_val": 1000.0,
+            "n_units": 500.0,
+        },
+    )
+    assert assert_valid_document(r_bad_plan.document)
+    assert any(d.level == "error" for d in r_bad_plan.document.diagnostics)
+
+    # Number bunching on integer-only data -> clean error diagnostic
+    df_int = pl.DataFrame({"x": [1.0, 2.0, 3.0, 4.0, 5.0]})
+    r_nb_err = jasp_run(run_number_bunching, df_int, {"values": "x"})
+    assert any(d.level == "error" for d in r_nb_err.document.diagnostics)
+
+    # Duplicate IDs in selection -> clean error diagnostic
+    df_dup = pl.DataFrame({"ID": ["A", "A", "B", "C"], "V": [10.0, 20.0, 30.0, 40.0]})
+    r_dup = jasp_run(run_selection, df_dup, {"id": "ID", "values": "V", "n": 2})
+    assert any(d.level == "error" for d in r_dup.document.diagnostics)

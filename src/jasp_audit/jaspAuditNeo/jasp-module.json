@@ -1,0 +1,30 @@
+{
+  "manifest_version": 1,
+  "name": "jaspAuditNeo",
+  "title": "Audit (NEO)",
+  "version": "0.1.0",
+  "runtime": "python",
+  "package": "jasp_audit",
+  "protocol_version": 1,
+  "ui_api": 1,
+  "author": "JASP Team",
+  "maintainer": "JASP Team <info@jasp-stats.org>",
+  "website": "jasp-stats.org",
+  "license": "GPL (>= 3)",
+  "description": "Classical & Bayesian Audit Sampling, True Value Estimation, Benford's Law, Repeated Values Analysis, and Algorithmic Fairness powered by NEO Python SDK and jaspbayes-rs.",
+  "analyses": [
+    "auditClassicalWorkflow",
+    "auditBayesianWorkflow",
+    "auditClassicalPlanning",
+    "auditBayesianPlanning",
+    "auditSelection",
+    "auditClassicalEvaluation",
+    "auditBayesianEvaluation",
+    "auditClassicalEstimation",
+    "auditBayesianEstimation",
+    "auditClassicalBenfordsLaw",
+    "auditClassicalNumberBunching",
+    "auditClassicalFairnessWorkflow",
+    "auditClassicalFairness"
+  ]
+}
