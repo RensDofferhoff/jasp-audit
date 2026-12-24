@@ -16,7 +16,6 @@ from pathlib import Path
 
 import numpy as np
 import polars as pl
-import pyarrow as pa
 import pytest
 
 import jasp
@@ -1019,7 +1018,7 @@ def test_d11_encoded_tokens_and_factor_level_ordering(tmp_path):
         }
     )
 
-    ds, d2t = make_encoded_dataset(df_spec, tmp_path / "d11_av2")
+    ds, d2t = make_encoded_dataset(df_spec, tmp_path / "d11_v3")
 
     # 1. Selection with D11 tokens + NEO output_dataset + output_column
     r_sel = jasp_run(

@@ -20,26 +20,12 @@ from pathlib import Path
 import subprocess
 from typing import Any
 
-import pyarrow as pa
-import pyarrow.ipc as pa_ipc
+import polars as pl
 import pytest
 
 import jasp
 import jasp.testing as jt
 from jasp_audit import MODULE
-
-
-def _d11(name: str) -> str:
-    return f"jasp_enc_hex_{name.encode('utf-8').hex()}_end"
-
-
-def _write_arrow(path: Path, fields: list[pa.Field], columns: list[pa.Array]) -> jasp.Dataset:
-    schema = pa.schema(fields)
-    table = pa.table(columns, schema=schema)
-    with pa.OSFile(str(path), "wb") as sink:
-        with pa_ipc.new_file(sink, schema) as writer:
-            writer.write_table(table)
-    return jasp.Dataset(path)
 
 
 def _walk_nodes(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -136,10 +122,6 @@ def _assert_currency_fmt(fmt: dict[str, Any] | None, *, code: str, symbol: str, 
 
 def test_audit_workflow_and_evaluation_decimal_currency_exact_totals_and_format_spec(tmp_path: Path) -> None:
     """Decimal128 EUR columns preserve exact 0.10 + 0.20 == 0.30 totals and emit currency formatSpec."""
-    id_tok = _d11("Invoice ID")
-    book_tok = _d11("Book Value")
-    audit_tok = _d11("Audit Value")
-
     # 100 items; first two have exact 0.10 and 0.20 misstatements (where float64 0.10 + 0.20 != 0.30)
     ids = [f"INV-{i + 1:03d}" for i in range(100)]
     book_dec = [Decimal("100.10"), Decimal("200.20")] + [Decimal("100.00")] * 98
@@ -147,26 +129,25 @@ def test_audit_workflow_and_evaluation_decimal_currency_exact_totals_and_format_
     # Exact population book value: 100.10 + 200.20 + 9800.00 = 10100.30
     # Exact total misstatement diff: 0.10 + 0.20 = 0.30
 
-    eur_meta = {
-        b"jasp:measure": b"scale",
-        b"jasp:semantic": b"currency",
-        b"jasp:currency_code": b"EUR",
-        b"jasp:decimals": b"2",
-    }
-    fields = [
-        pa.field(id_tok, pa.utf8(), metadata={b"jasp:measure": b"nominal", b"jasp:display_name": b"Invoice ID"}),
-        pa.field(book_tok, pa.decimal128(38, 2), metadata={**eur_meta, b"jasp:display_name": b"Book Value"}),
-        pa.field(audit_tok, pa.decimal128(38, 2), metadata={**eur_meta, b"jasp:display_name": b"Audit Value"}),
-    ]
-    ds = _write_arrow(
-        tmp_path / "audit_eur.arrow",
-        fields,
-        [
-            pa.array(ids, type=pa.utf8()),
-            pa.array(book_dec, type=pa.decimal128(38, 2)),
-            pa.array(audit_dec, type=pa.decimal128(38, 2)),
-        ],
+    eur_fmt = {"semantic": "currency", "currency_code": "EUR", "decimals": 2}
+    df = pl.DataFrame(
+        {
+            "Invoice ID": pl.Series("Invoice ID", ids, dtype=pl.String),
+            "Book Value": pl.Series("Book Value", book_dec, dtype=pl.Decimal(38, 2)),
+            "Audit Value": pl.Series("Audit Value", audit_dec, dtype=pl.Decimal(38, 2)),
+        }
     )
+    ds, d2t = jt.make_encoded_dataset(
+        df,
+        tmp_path / "audit_eur_v3",
+        dataset_id="audit-eur",
+        column_types={"Invoice ID": "nominal", "Book Value": "scale", "Audit Value": "scale"},
+        column_data_types={"Invoice ID": "utf8"},
+        column_formats={"Book Value": eur_fmt, "Audit Value": eur_fmt},
+    )
+    id_tok = d2t["Invoice ID"]
+    book_tok = d2t["Book Value"]
+    audit_tok = d2t["Audit Value"]
 
     # 1. Classical Workflow (procedure book distribution + selection + evaluation in monetary amount mode)
     res_wf = jt.run(
@@ -286,7 +267,6 @@ def test_audit_workflow_and_evaluation_decimal_currency_exact_totals_and_format_
 
 def test_audit_benford_decimal128_exact_digits_beyond_float64(tmp_path: Path) -> None:
     """Benford's Law extracts exact last/first digits from Decimal128 without float64 rounding loss."""
-    val_tok = _d11("Ledger Amount")
     # 17+ significant digits: float64 rounds 12345678901234567.89 -> 12345678901234568.0 (losing '.89'!)
     dec_vals = [
         Decimal("12345678901234567.89"),  # exact last digit = 9
@@ -300,23 +280,15 @@ def test_audit_benford_decimal128_exact_digits_beyond_float64(tmp_path: Path) ->
         Decimal("92345678901234567.81"),  # exact last digit = 1
         Decimal("11345678901234567.89"),  # exact last digit = 9
     ]
-    ds = _write_arrow(
-        tmp_path / "benford_usd.arrow",
-        [
-            pa.field(
-                val_tok,
-                pa.decimal128(38, 2),
-                metadata={
-                    b"jasp:measure": b"scale",
-                    b"jasp:display_name": b"Ledger Amount",
-                    b"jasp:semantic": b"currency",
-                    b"jasp:currency_code": b"USD",
-                    b"jasp:decimals": b"2",
-                },
-            )
-        ],
-        [pa.array(dec_vals, type=pa.decimal128(38, 2))],
+    df = pl.DataFrame({"Ledger Amount": pl.Series("Ledger Amount", dec_vals, dtype=pl.Decimal(38, 2))})
+    ds, d2t = jt.make_encoded_dataset(
+        df,
+        tmp_path / "benford_usd_v3",
+        dataset_id="benford-usd",
+        column_types={"Ledger Amount": "scale"},
+        column_formats={"Ledger Amount": {"semantic": "currency", "currency_code": "USD", "decimals": 2}},
     )
+    val_tok = d2t["Ledger Amount"]
 
     res = jt.run(
         MODULE.analyses["auditClassicalBenfordsLaw"],
@@ -352,32 +324,28 @@ def test_audit_benford_decimal128_exact_digits_beyond_float64(tmp_path: Path) ->
 
 def test_audit_estimation_and_number_bunching_currency_and_plain_numeric_parity(tmp_path: Path) -> None:
     """Estimation & Number Bunching emit currency formatSpec for Decimal EUR and None for plain float64."""
-    book_tok = _d11("Book EUR")
-    audit_tok = _d11("Audit EUR")
-
     book_dec = [Decimal(f"{100 + i * 10}.{(i * 13) % 97:02d}") for i in range(25)]
     audit_dec = [
         book_dec[i] if i % 5 != 0 else book_dec[i] - Decimal("5.00")
         for i in range(25)
     ]
 
-    eur_meta = {
-        b"jasp:measure": b"scale",
-        b"jasp:semantic": b"currency",
-        b"jasp:currency_code": b"EUR",
-        b"jasp:decimals": b"2",
-    }
-    ds_eur = _write_arrow(
-        tmp_path / "est_eur.arrow",
-        [
-            pa.field(book_tok, pa.decimal128(38, 2), metadata={**eur_meta, b"jasp:display_name": b"Book EUR"}),
-            pa.field(audit_tok, pa.decimal128(38, 2), metadata={**eur_meta, b"jasp:display_name": b"Audit EUR"}),
-        ],
-        [
-            pa.array(book_dec, type=pa.decimal128(38, 2)),
-            pa.array(audit_dec, type=pa.decimal128(38, 2)),
-        ],
+    eur_fmt = {"semantic": "currency", "currency_code": "EUR", "decimals": 2}
+    df_eur = pl.DataFrame(
+        {
+            "Book EUR": pl.Series("Book EUR", book_dec, dtype=pl.Decimal(38, 2)),
+            "Audit EUR": pl.Series("Audit EUR", audit_dec, dtype=pl.Decimal(38, 2)),
+        }
     )
+    ds_eur, d2t = jt.make_encoded_dataset(
+        df_eur,
+        tmp_path / "est_eur_v3",
+        dataset_id="est-eur",
+        column_types={"Book EUR": "scale", "Audit EUR": "scale"},
+        column_formats={"Book EUR": eur_fmt, "Audit EUR": eur_fmt},
+    )
+    book_tok = d2t["Book EUR"]
+    audit_tok = d2t["Audit EUR"]
 
     res_ce = jt.run(
         MODULE.analyses["auditClassicalEstimation"],
@@ -439,16 +407,15 @@ def test_audit_estimation_and_number_bunching_currency_and_plain_numeric_parity(
     assert nb_fmts["counts"] is None
 
     # Plain float64 dataset must emit NO formatSpec (100% existing parity)
-    ds_plain = _write_arrow(
-        tmp_path / "est_plain.arrow",
-        [
-            pa.field("book", pa.float64(), metadata={b"jasp:measure": b"scale"}),
-            pa.field("audit", pa.float64(), metadata={b"jasp:measure": b"scale"}),
-        ],
-        [
-            pa.array([float(v) for v in book_dec], type=pa.float64()),
-            pa.array([float(v) for v in audit_dec], type=pa.float64()),
-        ],
+    ds_plain = jasp.Dataset.from_polars(
+        pl.DataFrame(
+            {
+                "book": pl.Series("book", [float(v) for v in book_dec], dtype=pl.Float64),
+                "audit": pl.Series("audit", [float(v) for v in audit_dec], dtype=pl.Float64),
+            }
+        ),
+        tmp_path / "est_plain.json",
+        column_types={"book": "scale", "audit": "scale"},
     )
     res_plain = jt.run(
         MODULE.analyses["auditClassicalEstimation"],
