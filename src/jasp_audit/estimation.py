@@ -27,8 +27,8 @@ from ._plots import plot_book_audit_scatter, plot_estimation_prior_posterior
 class ClassicalEstimationOptions(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
-    bookValues: str = ""
-    auditValues: str = ""
+    bookValues: str = jasp.Var(min_numeric_levels=1)
+    auditValues: str = jasp.Var(min_numeric_levels=1)
     confidence: float = 0.95
     populationSize: int = 0
     populationValue: float = 0.0

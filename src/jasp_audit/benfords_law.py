@@ -38,7 +38,7 @@ from ._plots import (
 class BenfordsLawOptions(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
-    values: str = ""
+    values: str = jasp.Var(min_numeric_levels=1)
     confidence: float = 0.95
     distribution: str = "benford"
     digits: str = "first"

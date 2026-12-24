@@ -11,6 +11,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+import jasp
+
 from ._common import coerce_percent_or_prop, coerce_prob, coerce_single_var, coerce_var_list, unwrap_qml
 
 
@@ -123,8 +125,8 @@ class SelectionOptions(_BaseAuditSamplingOptions):
     workflow: bool = False
 
     id: str = ""
-    values: str = ""
-    rank: str = ""
+    values: str = jasp.Var(min_numeric_levels=1)
+    rank: str = jasp.Var(min_numeric_levels=1)
     variables: list[str] = Field(default_factory=list)
 
     n: int = 0
@@ -157,7 +159,7 @@ class ClassicalEvaluationOptions(_BaseAuditSamplingOptions):
 
     # Variables
     id: str = ""
-    values: str = ""
+    values: str = jasp.Var(min_numeric_levels=1)
     values_audit: str = Field(default="", alias="values.audit")
     times: str = ""
     stratum: str = ""
@@ -269,7 +271,7 @@ class ClassicalWorkflowOptions(ClassicalEvaluationOptions):
 
     # Selection stage
     add_sel_vars: bool = False
-    rank: str = ""
+    rank: str = jasp.Var(min_numeric_levels=1)
     variables: list[str] = Field(default_factory=list)
     seed: int = 1
     randomize: bool = False

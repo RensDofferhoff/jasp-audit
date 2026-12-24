@@ -30,9 +30,9 @@ class FairnessOptions(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
     workflow: bool = False
-    target: str = ""
-    predictions: str = ""
-    protected: str = ""
+    target: str = jasp.Var(min_levels=2)
+    predictions: str = jasp.Var(min_levels=2)
+    protected: str = jasp.Var(min_levels=2)
     conf_level: float = 0.95
     metric: str = "prp"
     privileged: str = ""

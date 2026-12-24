@@ -31,7 +31,7 @@ from ._plots import plot_number_bunching_sim, plot_number_bunching_values
 class NumberBunchingOptions(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
-    values: str = ""
+    values: str = jasp.Var(min_numeric_levels=1)
     avgFrequency: bool = True
     entropy: bool = False
     shuffle: str = "lasttwo"
