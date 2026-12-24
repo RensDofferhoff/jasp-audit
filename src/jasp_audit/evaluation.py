@@ -12,7 +12,16 @@ from scipy import stats
 import jasp
 import jaspbayes_rs as jb
 
-from ._common import audit_section, compute_audit_risk_model, display_col_name, make_footnotes
+from ._common import (
+    audit_section,
+    compute_audit_risk_model,
+    currency_column_meta,
+    currency_format_spec,
+    display_col_name,
+    exact_decimal_diffs,
+    exact_decimal_sum,
+    make_footnotes,
+)
 from ._jfa_engine import (
     audit_prior,
     evaluation,
@@ -136,17 +145,19 @@ def _step_eval_data(
     if stratum_col and stratum_col in df_full.columns:
         strata_levels = jasp.factor_levels(df_full[stratum_col])
 
+    N_units_exact_str: str | None = None
     if data_type == "pdata":
         if val_col and val_col in df_full.columns:
             valid_pop = df_full.drop_nulls([val_col])
             N_items_eff = valid_pop.height
-            N_units_eff = float(valid_pop[val_col].cast(pl.Float64).sum())
+            N_units_eff, N_units_exact_str = exact_decimal_sum(valid_pop[val_col])
             if stratum_col and stratum_col in valid_pop.columns:
                 valid_ps = valid_pop.drop_nulls([stratum_col])
                 for lv in strata_levels:
                     sub_lv = valid_ps.filter(pl.col(stratum_col).cast(pl.Utf8) == lv)
                     strata_N_items[lv] = sub_lv.height
-                    strata_N_units[lv] = float(sub_lv[val_col].cast(pl.Float64).sum())
+                    s_units, _ = exact_decimal_sum(sub_lv[val_col])
+                    strata_N_units[lv] = s_units
         else:
             valid_pop = df_full.drop_nulls([id_col])
             N_items_eff = valid_pop.height
@@ -205,6 +216,11 @@ def _step_eval_data(
         else np.ones(sample_df.height, dtype=np.int64)
     )
     book_arr = sample_df[val_col].cast(pl.Float64).to_numpy() if (val_col and val_col in sample_df.columns) else None
+    dec_diffs = (
+        exact_decimal_diffs(sample_df[val_col], sample_df[audit_col])
+        if (not is_binary and val_col and val_col in sample_df.columns)
+        else None
+    )
 
     pr = (
         audit_prior(
@@ -246,9 +262,15 @@ def _step_eval_data(
                 t_s = float(x_s)
             else:
                 assert b_s is not None
-                taints_s = np.where(b_s != 0.0, (b_s - a_s) / b_s, 0.0)
+                dec_s = exact_decimal_diffs(sdf[val_col], sdf[audit_col])
+                if dec_s is not None:
+                    d_s_arr = np.array(dec_s[0], dtype=np.float64)
+                    taints_s = np.where(b_s != 0.0, d_s_arr / b_s, 0.0)
+                    x_s = int(sum(1 for flag in dec_s[1] if flag))
+                else:
+                    taints_s = np.where(b_s != 0.0, (b_s - a_s) / b_s, 0.0)
+                    x_s = int(np.sum(np.abs(b_s - a_s) > 1e-12))
                 n_s = int(np.sum(tm_s))
-                x_s = int(np.sum(np.abs(b_s - a_s) > 1e-12))
                 t_s = float(np.sum(taints_s * tm_s))
             strata_data[lv] = {
                 "n": n_s,
@@ -301,9 +323,14 @@ def _step_eval_data(
             t_eff = float(x_eff)
         else:
             assert book_arr is not None
-            taints = np.where(book_arr != 0.0, (book_arr - audit_arr) / book_arr, 0.0)
+            if dec_diffs is not None:
+                d_arr = np.array(dec_diffs[0], dtype=np.float64)
+                taints = np.where(book_arr != 0.0, d_arr / book_arr, 0.0)
+                x_eff = int(sum(1 for flag in dec_diffs[1] if flag))
+            else:
+                taints = np.where(book_arr != 0.0, (book_arr - audit_arr) / book_arr, 0.0)
+                x_eff = int(np.sum(np.abs(book_arr - audit_arr) > 1e-12))
             n_eff = int(np.sum(times_arr))
-            x_eff = int(np.sum(np.abs(book_arr - audit_arr) > 1e-12))
             t_eff = float(np.sum(taints * times_arr))
 
         eff_method = "stringer.lta" if (method == "stringer.binomial" and lta) else method
@@ -343,34 +370,64 @@ def _step_eval_data(
             misstated_rows.append(r_m)
     else:
         assert book_arr is not None
-        err_mask = np.abs(book_arr - audit_arr) > 1e-12
-        for idx in np.where(err_mask)[0].tolist():
-            bv = float(book_arr[idx])
-            av = float(audit_arr[idx])
-            diff = bv - av
-            tnt = (diff / bv) if bv != 0.0 else 0.0
-            misstated_rows.append(
-                {
-                    "id": ids_list[idx],
-                    "values": bv,
-                    "values_audit": av,
-                    "diff": diff,
-                    "taint": tnt,
-                    "times": f"x{int(times_arr[idx])}",
-                    "times_num": int(times_arr[idx]),
-                }
-            )
+        if dec_diffs is not None:
+            diffs_list, mis_flags, total_diff_exact, total_diff_exact_str = dec_diffs
+            err_indices = [idx for idx, flag in enumerate(mis_flags) if flag]
+            for idx in err_indices:
+                bv = float(book_arr[idx])
+                av = float(audit_arr[idx])
+                diff = float(diffs_list[idx])
+                tnt = (diff / bv) if bv != 0.0 else 0.0
+                misstated_rows.append(
+                    {
+                        "id": ids_list[idx],
+                        "values": bv,
+                        "values_audit": av,
+                        "diff": diff,
+                        "taint": tnt,
+                        "times": f"x{int(times_arr[idx])}",
+                        "times_num": int(times_arr[idx]),
+                    }
+                )
+        else:
+            total_diff_exact = None
+            total_diff_exact_str = None
+            err_mask = np.abs(book_arr - audit_arr) > 1e-12
+            for idx in np.where(err_mask)[0].tolist():
+                bv = float(book_arr[idx])
+                av = float(audit_arr[idx])
+                diff = bv - av
+                tnt = (diff / bv) if bv != 0.0 else 0.0
+                misstated_rows.append(
+                    {
+                        "id": ids_list[idx],
+                        "values": bv,
+                        "values_audit": av,
+                        "diff": diff,
+                        "taint": tnt,
+                        "times": f"x{int(times_arr[idx])}",
+                        "times_num": int(times_arr[idx]),
+                    }
+                )
 
     # Expanded unit-level taints for sequential BF
     if is_binary:
         taints_exp = np.repeat((audit_arr == 1.0).astype(np.float64), np.maximum(1, times_arr))
     else:
         assert book_arr is not None
-        t_raw = np.where(book_arr != 0.0, (book_arr - audit_arr) / book_arr, 0.0)
+        if dec_diffs is not None:
+            t_raw = np.where(book_arr != 0.0, np.array(dec_diffs[0], dtype=np.float64) / book_arr, 0.0)
+        else:
+            t_raw = np.where(book_arr != 0.0, (book_arr - audit_arr) / book_arr, 0.0)
         taints_exp = np.repeat(t_raw, np.maximum(1, times_arr))
 
     ev["is_binary"] = is_binary
     ev["misstated_rows"] = misstated_rows
+    if not is_binary and dec_diffs is not None:
+        ev["total_diff_exact"] = total_diff_exact
+        ev["total_diff_exact_str"] = total_diff_exact_str
+    if N_units_exact_str is not None:
+        ev["N_units_exact_str"] = N_units_exact_str
     ev["taints_expanded"] = taints_exp
     ev["book_values"] = book_arr
     ev["audit_values"] = audit_arr
@@ -556,6 +613,13 @@ def render_evaluation_stage(
         N_eff = float(ev.get("N_units_eff") or ev.get("N_units") or 0.0)
         mat_rel = ev["materiality"]
         in_mon = bool(ev.get("in_monetary", False))
+        curr_meta = currency_column_meta(data, opts.values, opts.values_audit)
+        book_meta = currency_column_meta(data, opts.values) or curr_meta
+        audit_meta = currency_column_meta(data, opts.values_audit) or curr_meta
+        curr_fmt = currency_format_spec(data, opts.values, opts.values_audit)
+        book_fmt = currency_format_spec(data, opts.values) or curr_fmt
+        audit_fmt = currency_format_spec(data, opts.values_audit) or curr_fmt
+        mon_fmt = curr_fmt if (opts.display == "amount" and N_eff > 0) else None
 
         def _scale_out(val: float) -> float:
             if val is None or math.isnan(val) or math.isinf(val):
@@ -597,12 +661,12 @@ def render_evaluation_stage(
                     if (opts.overallMaterialityType == "overallMaterialityAbsolute" and N_eff > 0)
                     else opts.overallMaterialityPercentage
                 )
-                cols.append(jasp.TableColumn(key="overall", label="Overall materiality", type="number"))
+                cols.append(jasp.TableColumn(key="overall", label="Overall materiality", type="number", format_spec=mon_fmt))
                 row["overall"] = (ov_rel * N_eff) if (opts.display == "amount" and N_eff > 0) else ov_rel
-            cols.append(jasp.TableColumn(key="materiality", label="Performance materiality", type="number"))
+            cols.append(jasp.TableColumn(key="materiality", label="Performance materiality", type="number", format_spec=mon_fmt))
             row["materiality"] = (mat_rel * N_eff) if (opts.display == "amount" and N_eff > 0) else mat_rel
         if opts.min_precision_test:
-            cols.append(jasp.TableColumn(key="min_precision", label="Min. precision", type="number"))
+            cols.append(jasp.TableColumn(key="min_precision", label="Min. precision", type="number", format_spec=mon_fmt))
             row["min_precision"] = (
                 opts.min_precision_rel_val * N_eff if (opts.display == "amount" and N_eff > 0) else opts.min_precision_rel_val
             )
@@ -611,7 +675,7 @@ def render_evaluation_stage(
                 jasp.TableColumn(key="n", label="Sample size", type="int"),
                 jasp.TableColumn(key="x", label="Misstatements", type="int"),
                 jasp.TableColumn(key="t", label="Taint", type="number"),
-                jasp.TableColumn(key="mle", label="Most likely misstatement", type="number"),
+                jasp.TableColumn(key="mle", label="Most likely misstatement", type="number", format_spec=mon_fmt),
             ]
         )
         row["n"] = ev["n"]
@@ -620,20 +684,20 @@ def render_evaluation_stage(
         row["mle"] = _scale_out(ev["mle"])
 
         if opts.area == "less":
-            cols.append(jasp.TableColumn(key="ub", label=f"{conf_eff * 100:.2f}% Upper bound", type="number"))
+            cols.append(jasp.TableColumn(key="ub", label=f"{conf_eff * 100:.2f}% Upper bound", type="number", format_spec=mon_fmt))
             row["ub"] = _scale_out(ev["ub"])
         elif opts.area == "greater":
-            cols.append(jasp.TableColumn(key="lb", label=f"{conf_eff * 100:.2f}% Lower bound", type="number"))
+            cols.append(jasp.TableColumn(key="lb", label=f"{conf_eff * 100:.2f}% Lower bound", type="number", format_spec=mon_fmt))
             row["lb"] = _scale_out(ev["lb"])
         else:
             hi_pct = (1.0 - (1.0 - conf_eff) / 2.0) * 100.0
             lo_pct = 100.0 - hi_pct
-            cols.append(jasp.TableColumn(key="lb", label=f"{lo_pct:.2f}% Lower bound", type="number"))
-            cols.append(jasp.TableColumn(key="ub", label=f"{hi_pct:.2f}% Upper bound", type="number"))
+            cols.append(jasp.TableColumn(key="lb", label=f"{lo_pct:.2f}% Lower bound", type="number", format_spec=mon_fmt))
+            cols.append(jasp.TableColumn(key="ub", label=f"{hi_pct:.2f}% Upper bound", type="number", format_spec=mon_fmt))
             row["lb"] = _scale_out(ev["lb"])
             row["ub"] = _scale_out(ev["ub"])
 
-        cols.append(jasp.TableColumn(key="precision", label="Precision", type="number"))
+        cols.append(jasp.TableColumn(key="precision", label="Precision", type="number", format_spec=mon_fmt))
         row["precision"] = _scale_out(ev["precision"])
 
         if not bayesian and opts.materiality_test and opts.method in ("poisson", "binomial", "hypergeometric"):
@@ -690,12 +754,12 @@ def render_evaluation_stage(
             t_cols = [jasp.TableColumn(key="id", label="ID", type="string")]
             has_val = bool(opts.values and data is not None and opts.values in data.columns)
             if has_val:
-                t_cols.append(jasp.TableColumn(key="values", label="Book value", type="number"))
+                t_cols.append(jasp.TableColumn(key="values", label="Book value", type="number", format_spec=book_fmt))
             if not is_bin:
                 t_cols.extend(
                     [
-                        jasp.TableColumn(key="values_audit", label="Audit value", type="number"),
-                        jasp.TableColumn(key="diff", label="Difference", type="number"),
+                        jasp.TableColumn(key="values_audit", label="Audit value", type="number", format_spec=audit_fmt),
+                        jasp.TableColumn(key="diff", label="Difference", type="number", format_spec=curr_fmt),
                     ]
                 )
             t_cols.extend(
@@ -724,7 +788,7 @@ def render_evaluation_stage(
                     tot_r["values"] = None
                 if not is_bin:
                     tot_r["values_audit"] = None
-                    tot_r["diff"] = tot_diff
+                    tot_r["diff"] = ev.get("total_diff_exact", tot_diff)
                 out_m_rows.append(tot_r)
                 t_fns = []
             else:
@@ -850,6 +914,7 @@ def render_evaluation_stage(
                         overall_materiality=ov_rel_p,
                         display=opts.display,
                         N_units=N_eff,
+                        value_meta=curr_meta,
                     ),
                 )
 
@@ -888,6 +953,8 @@ def render_evaluation_stage(
                     show_ids=opts.plotScatterId,
                     book_label=display_col_name(data, opts.values) or "Book value",
                     audit_label=display_col_name(data, opts.values_audit) or "Audit value",
+                    book_meta=book_meta,
+                    audit_meta=audit_meta,
                 ),
             )
 
@@ -967,7 +1034,7 @@ def render_evaluation_stage(
                     "Corrections to Population",
                     columns=[
                         jasp.TableColumn(key="name", label="", type="string"),
-                        jasp.TableColumn(key="correction", label="Correction", type="number"),
+                        jasp.TableColumn(key="correction", label="Correction", type="number", format_spec=mon_fmt),
                     ],
                     rows=[{"name": cname, "correction": corr_val}],
                     footnotes=make_footnotes([cfn], prefix="corr_fn"),

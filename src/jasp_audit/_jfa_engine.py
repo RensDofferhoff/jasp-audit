@@ -2139,11 +2139,53 @@ def bayesian_estimation(
 # ---------------------------------------------------------------------------
 
 
-def extract_digits(values: np.ndarray, check: str = "first") -> tuple[np.ndarray, np.ndarray]:
-    """Extract leading/first-two/last digits and keep mask (matching `jfa::extract_digits`)."""
+def _extract_digit_from_exact_decimal_str(raw: str, check: str) -> int:
+    """Extract exact first / first-two / last significant digit from a base-10 decimal string."""
+    s = raw.strip()
+    if not s:
+        return -1
+    if s[0] in ("+", "-"):
+        s = s[1:]
+    # Strip decimal point and isolate base-10 digits (Decimal `format(d, "f")` never uses exponent notation)
+    digits_only = "".join(ch for ch in s if ch.isdigit())
+    sig = digits_only.lstrip("0")
+    if not sig:
+        return -1
+    if check == "first":
+        return int(sig[0])
+    if check == "firsttwo":
+        two = sig[:2] if len(sig) >= 2 else (sig[0] + "0")
+        d = int(two)
+        return d if 10 <= d <= 99 else -1
+    if check == "last":
+        trimmed = sig.rstrip("0")
+        if not trimmed:
+            return -1
+        last_d = int(trimmed[-1])
+        return last_d if 1 <= last_d <= 9 else -1
+    raise ValueError(f"Unknown digit check mode: {check!r}")
+
+
+def extract_digits(
+    values: np.ndarray,
+    check: str = "first",
+    *,
+    exact_strings: Sequence[str] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Extract leading/first-two/last digits and keep mask (matching `jfa::extract_digits`).
+
+    When `exact_strings` is supplied (e.g. from Arrow `Decimal128`), digits are extracted directly
+    from exact base-10 strings without IEEE-754 rounding or 53-bit truncation.
+    """
     vals = np.asarray(values, dtype=np.float64)
     n = len(vals)
     digits = np.full(n, -1, dtype=np.int64)
+    if exact_strings is not None:
+        for i, raw_s in enumerate(exact_strings):
+            digits[i] = _extract_digit_from_exact_decimal_str(raw_s, check)
+        valid = digits > 0
+        return digits, valid
+
     for i, v in enumerate(vals):
         if math.isnan(v) or math.isinf(v) or v == 0.0:
             continue
@@ -2178,9 +2220,10 @@ def digit_test(
     reference: str = "benford",
     conf_level: float = 0.95,
     concentration: float = 1.0,
+    exact_strings: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Benford's Law / Uniform digit test using `jaspbayes_rs` for exact Multinomial & Binomial BFs."""
-    digits_all, valid_mask = extract_digits(values, check=check)
+    digits_all, valid_mask = extract_digits(values, check=check, exact_strings=exact_strings)
     valid_digits = digits_all[valid_mask]
     n = len(valid_digits)
     if n < 2:

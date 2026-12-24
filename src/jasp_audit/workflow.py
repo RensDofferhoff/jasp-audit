@@ -13,7 +13,15 @@ import polars as pl
 
 import jasp
 
-from ._common import add_arm_section, audit_section, compute_audit_risk_model, display_col_name
+from ._common import (
+    add_arm_section,
+    audit_section,
+    compute_audit_risk_model,
+    currency_column_meta,
+    currency_format_spec,
+    display_col_name,
+    exact_decimal_sum,
+)
 from ._plots import plot_book_distribution
 from .evaluation import render_evaluation_stage
 from .planning import run_planning_stage
@@ -39,10 +47,14 @@ def _step_procedure_summary(
         "book_values": None,
     }
     if val_col:
-        vals = df[val_col].cast(pl.Float64).to_numpy()
+        ser = df[val_col]
+        n_units_val, n_units_exact = exact_decimal_sum(ser, absolute=False)
+        n_units_abs, _ = exact_decimal_sum(ser, absolute=True)
+        vals = ser.cast(pl.Float64).to_numpy()
         out["book_values"] = vals
-        out["N_units"] = float(np.sum(vals))
-        out["N_units_abs"] = float(np.sum(np.abs(vals)))
+        out["N_units"] = n_units_val
+        out["N_units_exact"] = n_units_exact
+        out["N_units_abs"] = n_units_abs
         out["mean"] = float(np.mean(vals)) if len(vals) > 0 else float("nan")
         out["sd"] = float(np.std(vals, ddof=1)) if len(vals) > 1 else float("nan")
         q1, q2, q3 = np.quantile(vals, [0.25, 0.50, 0.75]) if len(vals) > 0 else (float("nan"),) * 3
@@ -101,6 +113,9 @@ def _run_workflow(
                     ),
                 )
 
+        curr_fmt = currency_format_spec(data, opts.values) if has_val else None
+        curr_meta = currency_column_meta(data, opts.values) if has_val else None
+
         if opts.tableBookDist and has_val and proc["book_values"] is not None:
             q1, q2, q3 = proc["quartiles"]
             psec.table(
@@ -108,13 +123,13 @@ def _run_workflow(
                 "Descriptive Statistics for Book Values",
                 columns=[
                     jasp.TableColumn(key="N", label="Population size", type="int"),
-                    jasp.TableColumn(key="val", label="Value", type="number"),
-                    jasp.TableColumn(key="absval", label="Absolute value", type="number"),
-                    jasp.TableColumn(key="mean", label="Mean", type="number"),
-                    jasp.TableColumn(key="sigma", label="Std. deviation", type="number"),
-                    jasp.TableColumn(key="q1", label="Q1", type="number"),
-                    jasp.TableColumn(key="q2", label="Median", type="number"),
-                    jasp.TableColumn(key="q3", label="Q3", type="number"),
+                    jasp.TableColumn(key="val", label="Value", type="number", format_spec=curr_fmt),
+                    jasp.TableColumn(key="absval", label="Absolute value", type="number", format_spec=curr_fmt),
+                    jasp.TableColumn(key="mean", label="Mean", type="number", format_spec=curr_fmt),
+                    jasp.TableColumn(key="sigma", label="Std. deviation", type="number", format_spec=curr_fmt),
+                    jasp.TableColumn(key="q1", label="Q1", type="number", format_spec=curr_fmt),
+                    jasp.TableColumn(key="q2", label="Median", type="number", format_spec=curr_fmt),
+                    jasp.TableColumn(key="q3", label="Q3", type="number", format_spec=curr_fmt),
                 ],
                 rows=[
                     {
@@ -140,6 +155,7 @@ def _run_workflow(
                     sd=proc["sd"],
                     quartiles=proc["quartiles"],
                     value_label=display_col_name(data, opts.values) or "Book value",
+                    value_meta=curr_meta,
                 ),
             )
 

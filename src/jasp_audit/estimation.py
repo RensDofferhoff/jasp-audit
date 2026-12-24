@@ -10,7 +10,16 @@ from pydantic import BaseModel, ConfigDict, model_validator
 
 import jasp
 
-from ._common import audit_section, coerce_prob, coerce_single_var, display_col_name, make_footnotes
+from ._common import (
+    audit_section,
+    coerce_prob,
+    coerce_single_var,
+    currency_column_meta,
+    currency_format_spec,
+    display_col_name,
+    exact_decimal_sum,
+    make_footnotes,
+)
 from ._jfa_engine import bayesian_estimation, classical_estimation
 from ._plots import plot_book_audit_scatter, plot_estimation_prior_posterior
 
@@ -81,7 +90,7 @@ def _step_classical_estimation(
     res["audit_arr"] = audit_arr
     res["book_arr"] = book_arr
     res["row_ids"] = df["__row_id"].to_list()
-    res["sample_book_sum"] = float(np.sum(book_arr)) if book_arr is not None else 0.0
+    res["sample_book_sum"] = exact_decimal_sum(df[book_col])[0] if book_col else 0.0
     return res
 
 
@@ -123,7 +132,7 @@ def _step_bayesian_estimation(
     res["audit_arr"] = audit_arr
     res["book_arr"] = book_arr
     res["row_ids"] = df["__row_id"].to_list()
-    res["sample_book_sum"] = float(np.sum(book_arr)) if book_arr is not None else 0.0
+    res["sample_book_sum"] = exact_decimal_sum(df[book_col])[0] if book_col else 0.0
     return res
 
 
@@ -148,11 +157,15 @@ def run_classical_estimation(data: jasp.Dataset, opts: ClassicalEstimationOption
     report = jasp.Report()
     title = _EST_TITLES.get(opts.estimator, "Estimation")
     ci_pct = f"{opts.confidence * 100:.0f}%"
+    curr_meta = currency_column_meta(data, opts.bookValues, opts.auditValues)
+    book_meta = currency_column_meta(data, opts.bookValues) or curr_meta
+    audit_meta = currency_column_meta(data, opts.auditValues) or curr_meta
+    curr_fmt = currency_format_spec(data, opts.bookValues, opts.auditValues)
     cols = [
-        jasp.TableColumn(key="estimate", label="Point estimate", type="number"),
-        jasp.TableColumn(key="uncertainty", label="Precision", type="number"),
-        jasp.TableColumn(key="lower", label=f"{ci_pct} CI Lower", type="number"),
-        jasp.TableColumn(key="upper", label=f"{ci_pct} CI Upper", type="number"),
+        jasp.TableColumn(key="estimate", label="Point estimate", type="number", format_spec=curr_fmt),
+        jasp.TableColumn(key="uncertainty", label="Precision", type="number", format_spec=curr_fmt),
+        jasp.TableColumn(key="lower", label=f"{ci_pct} CI Lower", type="number", format_spec=curr_fmt),
+        jasp.TableColumn(key="upper", label=f"{ci_pct} CI Upper", type="number", format_spec=curr_fmt),
     ]
 
     if not _estimation_ready(data, opts):
@@ -221,9 +234,9 @@ def run_classical_estimation(data: jasp.Dataset, opts: ClassicalEstimationOption
             "required_sample_size",
             "Required Sample Size",
             columns=[
-                jasp.TableColumn(key="realUncertainty", label="Achieved precision", type="number"),
+                jasp.TableColumn(key="realUncertainty", label="Achieved precision", type="number", format_spec=curr_fmt),
                 jasp.TableColumn(key="ncurrent", label="Current n", type="int"),
-                jasp.TableColumn(key="uncertainty", label="Required precision", type="number"),
+                jasp.TableColumn(key="uncertainty", label="Required precision", type="number", format_spec=curr_fmt),
                 jasp.TableColumn(key="n", label="Required n", type="int"),
                 jasp.TableColumn(key="nextra", label="Additional n", type="int"),
             ],
@@ -249,6 +262,8 @@ def run_classical_estimation(data: jasp.Dataset, opts: ClassicalEstimationOption
                 show_correlation=True,
                 book_label=display_col_name(data, opts.bookValues) or "Book values",
                 audit_label=display_col_name(data, opts.auditValues) or "Audit values",
+                book_meta=book_meta,
+                audit_meta=audit_meta,
             ),
         )
     return report
@@ -259,11 +274,15 @@ def run_bayesian_estimation(data: jasp.Dataset, opts: BayesianEstimationOptions)
     report = jasp.Report()
     title = f"Bayesian {_EST_TITLES.get(opts.estimator, 'Estimation')}"
     ci_pct = f"{opts.confidence * 100:.0f}%"
+    curr_meta = currency_column_meta(data, opts.bookValues, opts.auditValues)
+    book_meta = currency_column_meta(data, opts.bookValues) or curr_meta
+    audit_meta = currency_column_meta(data, opts.auditValues) or curr_meta
+    curr_fmt = currency_format_spec(data, opts.bookValues, opts.auditValues)
     cols = [
-        jasp.TableColumn(key="estimate", label="Posterior mode", type="number"),
-        jasp.TableColumn(key="uncertainty", label="Precision", type="number"),
-        jasp.TableColumn(key="lower", label=f"{ci_pct} CrI Lower", type="number"),
-        jasp.TableColumn(key="upper", label=f"{ci_pct} CrI Upper", type="number"),
+        jasp.TableColumn(key="estimate", label="Posterior mode", type="number", format_spec=curr_fmt),
+        jasp.TableColumn(key="uncertainty", label="Precision", type="number", format_spec=curr_fmt),
+        jasp.TableColumn(key="lower", label=f"{ci_pct} CrI Lower", type="number", format_spec=curr_fmt),
+        jasp.TableColumn(key="upper", label=f"{ci_pct} CrI Upper", type="number", format_spec=curr_fmt),
     ]
 
     if not _estimation_ready(data, opts):
@@ -328,6 +347,8 @@ def run_bayesian_estimation(data: jasp.Dataset, opts: BayesianEstimationOptions)
                 show_correlation=True,
                 book_label=display_col_name(data, opts.bookValues) or "Book values",
                 audit_label=display_col_name(data, opts.auditValues) or "Audit values",
+                book_meta=book_meta,
+                audit_meta=audit_meta,
             ),
         )
 
@@ -335,7 +356,7 @@ def run_bayesian_estimation(data: jasp.Dataset, opts: BayesianEstimationOptions)
         report.plot(
             "bayesian_estimation_prior_posterior",
             "Prior and Posterior Distribution",
-            plot_estimation_prior_posterior(res),
+            plot_estimation_prior_posterior(res, value_meta=curr_meta),
         )
 
     return report

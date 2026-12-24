@@ -20,7 +20,9 @@ from ._common import (
     bf_column_title,
     coerce_prob,
     coerce_single_var,
+    currency_format_spec,
     display_col_name,
+    exact_decimal_strings,
     format_bf_value,
     format_pval_text,
     make_footnotes,
@@ -75,6 +77,7 @@ def _step_digit_test(
     concentration: float,
 ) -> dict[str, Any]:
     df = view.to_polars(include_row_id=True).drop_nulls([val_col])
+    exact_strs = exact_decimal_strings(df[val_col])
     vals = df[val_col].cast(pl.Float64).to_numpy()
     if not np.all(np.isfinite(vals)):
         raise ValueError("Selected variable contains non-finite values.")
@@ -84,6 +87,7 @@ def _step_digit_test(
         reference=reference,
         conf_level=conf_level,
         concentration=concentration,
+        exact_strings=exact_strs,
     )
     res["raw_values"] = vals
     res["rows_1based"] = (df["__row_id"].to_numpy() + 1).tolist()
@@ -225,9 +229,10 @@ def run_benfords_law(data: jasp.Dataset, opts: BenfordsLawOptions) -> jasp.Repor
 
         # Table 3: Matched Rows
         if opts.matchTable:
+            curr_fmt = currency_format_spec(data, opts.values) if ready else None
             m_cols = [
                 jasp.TableColumn(key="row", label="Row", type="int"),
-                jasp.TableColumn(key="value", label="Value", type="number"),
+                jasp.TableColumn(key="value", label="Value", type="number", format_spec=curr_fmt),
             ]
             m_rows: list[dict[str, Any]] = []
             m_fns: list[str] = []

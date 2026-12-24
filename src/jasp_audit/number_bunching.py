@@ -14,7 +14,16 @@ from pydantic import BaseModel, ConfigDict, model_validator
 
 import jasp
 
-from ._common import audit_section, coerce_prob, coerce_single_var, display_col_name, format_pval_text, make_footnotes
+from ._common import (
+    audit_section,
+    coerce_prob,
+    coerce_single_var,
+    currency_column_meta,
+    currency_format_spec,
+    display_col_name,
+    format_pval_text,
+    make_footnotes,
+)
 from ._jfa_engine import repeated_test
 from ._plots import plot_number_bunching_sim, plot_number_bunching_values
 
@@ -183,8 +192,9 @@ def run_number_bunching(data: jasp.Dataset, opts: NumberBunchingOptions) -> jasp
 
         # Table 3: Frequency Table of Unique Values
         if opts.summaryTable:
+            curr_fmt = currency_format_spec(data, opts.values)
             f_cols = [
-                jasp.TableColumn(key="values", label="Value", type="number"),
+                jasp.TableColumn(key="values", label="Value", type="number", format_spec=curr_fmt),
                 jasp.TableColumn(key="counts", label="Count", type="int"),
                 jasp.TableColumn(key="percentage", label="Percentage", type="number"),
             ]
@@ -236,6 +246,7 @@ def run_number_bunching(data: jasp.Dataset, opts: NumberBunchingOptions) -> jasp
                         unique_counts=res["unique_counts"],
                         value_label=display_col_name(data, opts.values) or "Value",
                         no_heads=int(opts.noHeads),
+                        value_meta=currency_column_meta(data, opts.values),
                     ),
                 )
 

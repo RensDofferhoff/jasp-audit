@@ -22,6 +22,15 @@ from scipy import stats
 import jasp_graphs as jg
 
 
+def _axis_for_meta(meta: Any, fallback_title: str) -> tuple[str, alt.Axis | None]:
+    """Return `(effective_title, alt.Axis | None)` from `ColumnMeta` without adding theme properties."""
+    if meta is None:
+        return fallback_title, None
+    ax = jg.vl_axis_format_for_meta(meta, title=fallback_title)
+    eff_title = ax.pop("title", None) or fallback_title
+    return eff_title, (alt.Axis(**ax) if ax else None)
+
+
 # ---------------------------------------------------------------------------
 # 1. Book Values Distribution Histogram + Summary Dots
 # ---------------------------------------------------------------------------
@@ -34,10 +43,13 @@ def plot_book_distribution(
     sd: float,
     quartiles: tuple[float, float, float],
     value_label: str = "Book value",
+    value_meta: Any = None,
 ) -> alt.Chart:
     vals = np.asarray(values, dtype=np.float64)
     vals = vals[np.isfinite(vals)]
     counts, edges = np.histogram(vals, bins=min(20, max(5, int(np.sqrt(len(vals))))))
+    x_title, x_axis = _axis_for_meta(value_meta, value_label)
+    x_axis_kw: dict[str, Any] = {"axis": x_axis} if x_axis is not None else {}
     hist_df = pl.DataFrame(
         {
             "bin_start": edges[:-1].tolist(),
@@ -49,7 +61,7 @@ def plot_book_distribution(
         alt.Chart(hist_df)
         .mark_bar(opacity=0.75, clip=True)
         .encode(
-            x=alt.X("bin_start:Q", bin=alt.Bin(binned=True), title=value_label),
+            x=alt.X("bin_start:Q", bin=alt.Bin(binned=True), title=x_title, **x_axis_kw),
             x2=alt.X2("bin_end:Q"),
             y=alt.Y("count:Q", title="Frequency"),
             tooltip=[
@@ -75,7 +87,7 @@ def plot_book_distribution(
         alt.Chart(m_df)
         .mark_point(filled=True, size=90, clip=True)
         .encode(
-            x=alt.X("x:Q", title=value_label),
+            x=alt.X("x:Q", title=x_title, **x_axis_kw),
             y=alt.Y("y:Q", title="Frequency"),
             color=alt.Color(
                 "stat:N",
@@ -85,7 +97,7 @@ def plot_book_distribution(
             ),
             tooltip=[
                 alt.Tooltip("stat:N", title="Statistic"),
-                alt.Tooltip("x:Q", title=value_label, format=",.2f"),
+                alt.Tooltip("x:Q", title=x_title, format=",.2f"),
             ],
         )
     )
@@ -492,6 +504,7 @@ def plot_evaluation_objectives(
     overall_materiality: float | None = None,
     display: str = "number",
     N_units: float = 1.0,
+    value_meta: Any = None,
 ) -> alt.Chart:
     scale = N_units if (display == "amount" and N_units > 0) else 1.0
     is_amount = display == "amount" and N_units > 0
@@ -516,13 +529,16 @@ def plot_evaluation_objectives(
     colors = [it[2] for it in items]
     txt_labels = [f"{v:,.0f}" if is_amount else f"{v * 100:.2f}%" for v in vals]
 
+    x_title, x_axis = _axis_for_meta(value_meta if is_amount else None, "Monetary value" if is_amount else "Misstatement proportion")
+    x_axis_kw: dict[str, Any] = {"axis": x_axis} if x_axis is not None else {}
+
     df = pl.DataFrame({"label": labels, "value": vals, "text": txt_labels})
     bars = (
         alt.Chart(df)
         .mark_bar(clip=True)
         .encode(
             y=alt.Y("label:N", sort=labels[::-1], title=None),
-            x=alt.X("value:Q", title="Monetary value" if is_amount else "Misstatement proportion"),
+            x=alt.X("value:Q", title=x_title, **x_axis_kw),
             color=alt.Color("label:N", scale=alt.Scale(domain=labels, range=colors), legend=None),
             tooltip=[
                 alt.Tooltip("label:N", title="Quantity"),
@@ -535,7 +551,7 @@ def plot_evaluation_objectives(
         .mark_text(align="left", dx=5, clip=True)
         .encode(
             y=alt.Y("label:N", sort=labels[::-1], title=None),
-            x=alt.X("value:Q", title="Monetary value" if is_amount else "Misstatement proportion"),
+            x=alt.X("value:Q", title=x_title, **x_axis_kw),
             text="text:N",
         )
     )
@@ -612,12 +628,19 @@ def plot_book_audit_scatter(
     show_ids: bool = False,
     book_label: str = "Book value",
     audit_label: str = "Audit value",
+    book_meta: Any = None,
+    audit_meta: Any = None,
 ) -> alt.Chart:
     bv = np.asarray(book_values, dtype=np.float64)
     av = np.asarray(audit_values, dtype=np.float64)
     mask = np.isfinite(bv) & np.isfinite(av)
     bv = bv[mask]
     av = av[mask]
+    bx_title, bx_axis = _axis_for_meta(book_meta, book_label)
+    ay_title, ay_axis = _axis_for_meta(audit_meta, audit_label)
+    bx_kw: dict[str, Any] = {"axis": bx_axis} if bx_axis is not None else {}
+    ay_kw: dict[str, Any] = {"axis": ay_axis} if ay_axis is not None else {}
+
     status = ["Misstated" if abs(b - a) > 1e-12 else "Correct" for b, a in zip(bv.tolist(), av.tolist())]
     data_dict: dict[str, Any] = {
         "book": bv.tolist(),
@@ -640,16 +663,16 @@ def plot_book_audit_scatter(
         alt.Chart(diag_df)
         .mark_line(strokeDash=[5, 4], color="#64748B", clip=True)
         .encode(
-            x=alt.X("x:Q", title=book_label),
-            y=alt.Y("y:Q", title=audit_label),
+            x=alt.X("x:Q", title=bx_title, **bx_kw),
+            y=alt.Y("y:Q", title=ay_title, **ay_kw),
         )
     )
 
     st_order = ["Correct", "Misstated"]
     st_colors = ["#64748B", "#DC2626"]
     tt = [
-        alt.Tooltip("book:Q", title=book_label, format=",.2f"),
-        alt.Tooltip("audit:Q", title=audit_label, format=",.2f"),
+        alt.Tooltip("book:Q", title=bx_title, format=",.2f"),
+        alt.Tooltip("audit:Q", title=ay_title, format=",.2f"),
         alt.Tooltip("status:N", title="Status"),
     ]
     if "item_id" in data_dict:
@@ -661,8 +684,8 @@ def plot_book_audit_scatter(
             alt.Chart(df)
             .mark_circle(size=60, clip=True)
             .encode(
-                x=alt.X("book:Q", title=book_label),
-                y=alt.Y("audit:Q", title=audit_label),
+                x=alt.X("book:Q", title=bx_title, **bx_kw),
+                y=alt.Y("audit:Q", title=ay_title, **ay_kw),
                 color=alt.Color("status:N", title="", sort=st_order, scale=alt.Scale(domain=st_order, range=st_colors)),
                 opacity=alt.condition(sel, alt.value(0.9), alt.value(0.25)),
                 tooltip=tt,
@@ -674,8 +697,8 @@ def plot_book_audit_scatter(
             alt.Chart(df)
             .mark_circle(size=60, opacity=0.85, clip=True)
             .encode(
-                x=alt.X("book:Q", title=book_label),
-                y=alt.Y("audit:Q", title=audit_label),
+                x=alt.X("book:Q", title=bx_title, **bx_kw),
+                y=alt.Y("audit:Q", title=ay_title, **ay_kw),
                 color=alt.Color("status:N", title="", sort=st_order, scale=alt.Scale(domain=st_order, range=st_colors)),
                 tooltip=tt,
             )
@@ -691,8 +714,8 @@ def plot_book_audit_scatter(
             alt.Chart(reg_df)
             .mark_line(strokeWidth=2, color="#1D4ED8", clip=True)
             .encode(
-                x=alt.X("x:Q", title=book_label),
-                y=alt.Y("y:Q", title=audit_label),
+                x=alt.X("x:Q", title=bx_title, **bx_kw),
+                y=alt.Y("y:Q", title=ay_title, **ay_kw),
             )
         )
         ann_df = pl.DataFrame({"x": [lo + 0.05 * (hi - lo)], "y": [hi - 0.08 * (hi - lo)], "txt": [f"r = {r_val:.3f}"]})
@@ -700,8 +723,8 @@ def plot_book_audit_scatter(
             alt.Chart(ann_df)
             .mark_text(align="left", fontSize=13, fontWeight="bold", clip=True)
             .encode(
-                x=alt.X("x:Q", title=book_label),
-                y=alt.Y("y:Q", title=audit_label),
+                x=alt.X("x:Q", title=bx_title, **bx_kw),
+                y=alt.Y("y:Q", title=ay_title, **ay_kw),
                 text="txt:N",
             )
         )
@@ -713,8 +736,8 @@ def plot_book_audit_scatter(
                 alt.Chart(mis_df)
                 .mark_text(align="left", dx=6, dy=-4, fontSize=10, clip=True)
                 .encode(
-                    x=alt.X("book:Q", title=book_label),
-                    y=alt.Y("audit:Q", title=audit_label),
+                    x=alt.X("book:Q", title=bx_title, **bx_kw),
+                    y=alt.Y("audit:Q", title=ay_title, **ay_kw),
                     text="item_id:N",
                 )
             )
@@ -800,10 +823,12 @@ def plot_sequential_bf(
 # ---------------------------------------------------------------------------
 
 
-def plot_estimation_prior_posterior(est_result: dict[str, Any]) -> alt.Chart:
+def plot_estimation_prior_posterior(est_result: dict[str, Any], *, value_meta: Any = None) -> alt.Chart:
     post = est_result["posterior"]
     pr = est_result["prior"]
     has_prior = pr["mu"] is not None and pr["sigma"] is not None and pr["nu"] > 0 and pr["sigma"] > 0
+    x_title, x_axis = _axis_for_meta(value_meta, "True population value")
+    x_kw: dict[str, Any] = {"axis": x_axis} if x_axis is not None else {}
 
     lo = float(stats.t.ppf(0.0005, df=post["nu"], loc=post["mu"], scale=post["sigma"]))
     hi = float(stats.t.ppf(0.9995, df=post["nu"], loc=post["mu"], scale=post["sigma"]))
@@ -825,7 +850,7 @@ def plot_estimation_prior_posterior(est_result: dict[str, Any]) -> alt.Chart:
         alt.Chart(df)
         .mark_line(strokeWidth=2, clip=True)
         .encode(
-            x=alt.X("x:Q", title="True population value"),
+            x=alt.X("x:Q", title=x_title, **x_kw),
             y=alt.Y("y:Q", title="Density"),
             color=alt.Color("type:N", title="", sort=order),
             strokeDash=alt.StrokeDash(
@@ -1018,18 +1043,21 @@ def plot_number_bunching_values(
     unique_counts: np.ndarray,
     value_label: str = "Value",
     no_heads: int = 0,
+    value_meta: Any = None,
 ) -> alt.Chart:
     vals = np.asarray(unique_values, dtype=np.float64)
     cnts = np.asarray(unique_counts, dtype=np.int64)
+    x_title, x_axis = _axis_for_meta(value_meta, value_label)
+    x_kw: dict[str, Any] = {"axis": x_axis} if x_axis is not None else {}
     df = pl.DataFrame({"x": vals.tolist(), "y": cnts.tolist()})
     bars = (
         alt.Chart(df)
         .mark_bar(size=3 if len(vals) > 80 else 6, clip=True)
         .encode(
-            x=alt.X("x:Q", title=value_label),
+            x=alt.X("x:Q", title=x_title, **x_kw),
             y=alt.Y("y:Q", title="Frequency"),
             tooltip=[
-                alt.Tooltip("x:Q", title=value_label, format=".4g"),
+                alt.Tooltip("x:Q", title=x_title, format=".4g"),
                 alt.Tooltip("y:Q", title="Frequency", format=",.0f"),
             ],
         )
@@ -1048,7 +1076,7 @@ def plot_number_bunching_values(
             alt.Chart(top_df)
             .mark_text(dy=-8, fontSize=11, fontWeight="bold", clip=True)
             .encode(
-                x=alt.X("x:Q", title=value_label),
+                x=alt.X("x:Q", title=x_title, **x_kw),
                 y=alt.Y("y:Q", title="Frequency"),
                 text="lbl:N",
             )

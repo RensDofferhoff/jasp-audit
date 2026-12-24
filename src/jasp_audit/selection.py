@@ -15,7 +15,7 @@ import polars as pl
 
 import jasp
 
-from ._common import audit_section, display_col_name, make_footnotes
+from ._common import audit_section, currency_format_spec, display_col_name, exact_decimal_sum, make_footnotes
 from ._jfa_engine import selection
 from .sampling_options import SelectionOptions
 
@@ -61,6 +61,12 @@ def _step_selection(
     )
     sel["row_ids_all"] = df["__row_id"].to_list()
     sel["selected_df"] = df[sel["selected_idx0"].tolist()]
+    if val_col and isinstance(df[val_col].dtype, pl.Decimal):
+        pop_sum, _ = exact_decimal_sum(df[val_col], absolute=False)
+        sel_sum, _ = exact_decimal_sum(sel["selected_df"][val_col], absolute=False)
+        sel["selection_value"] = sel_sum
+        if pop_sum != 0.0:
+            sel["percentage"] = sel_sum / pop_sum
     return sel
 
 
@@ -153,6 +159,8 @@ def render_selection_stage(
                 )
             sec.text(f"{section_id}_explanation", msg)
 
+        curr_fmt = currency_format_spec(data, val_col) if val_col else None
+
         # Table 1: Selection Summary
         sum_cols = [
             jasp.TableColumn(key="size", label="No. units", type="int"),
@@ -160,7 +168,7 @@ def render_selection_stage(
         ]
         sum_row: dict[str, Any] = {"size": sel["n_units"], "items": sel["n_items"]}
         if sel["units"] == "values":
-            sum_cols.append(jasp.TableColumn(key="value", label="Selection value", type="number"))
+            sum_cols.append(jasp.TableColumn(key="value", label="Selection value", type="number", format_spec=curr_fmt))
             sum_cols.append(jasp.TableColumn(key="percentage", label="% of population value", type="number"))
             sum_row["value"] = sel["selection_value"]
             sum_row["percentage"] = sel["percentage"]
@@ -194,10 +202,10 @@ def render_selection_stage(
                 columns=[
                     jasp.TableColumn(key="stratum", label="", type="string"),
                     jasp.TableColumn(key="N_items", label="Items", type="int"),
-                    jasp.TableColumn(key="N_units", label="Value", type="number"),
+                    jasp.TableColumn(key="N_units", label="Value", type="number", format_spec=curr_fmt),
                     jasp.TableColumn(key="n_items", label="Selected items", type="int"),
                     jasp.TableColumn(key="n_units", label="Selected units", type="int"),
-                    jasp.TableColumn(key="value", label="Selection value", type="number"),
+                    jasp.TableColumn(key="value", label="Selection value", type="number", format_spec=curr_fmt),
                     jasp.TableColumn(key="percentage", label="% of total value", type="number"),
                 ],
                 rows=sel["stratum_info"],
@@ -282,7 +290,15 @@ def render_selection_stage(
                 ckey = f"col_{idx_c}"
                 clbl = display_col_name(data, c)
                 is_num = sel_df[c].dtype.is_numeric() and c != id_col
-                col_defs.append(jasp.TableColumn(key=ckey, label=clbl, type="number" if is_num else "string"))
+                c_fmt = currency_format_spec(data, c) if is_num else None
+                col_defs.append(
+                    jasp.TableColumn(
+                        key=ckey,
+                        label=clbl,
+                        type="number" if is_num else "string",
+                        format_spec=c_fmt,
+                    )
+                )
                 col_key_map.append((ckey, c, is_num))
 
             order_pos = np.arange(sel_df.height, dtype=np.int64)

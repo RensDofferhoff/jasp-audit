@@ -38,6 +38,8 @@ VariablesForm
 		title: 					qsTr("Book Value")
 		singleVariable:			true
 		allowedColumns:			["scale"]
+		preferredFormat:		"currency"
+		preserveExact:			true
 		minNumericLevels:		1
 		enabled: 				!mpu.checked
 		info:					qsTr("A numeric variable that contains the book (recorded) values of the items in the population.")
@@ -50,6 +52,8 @@ VariablesForm
 		title: 					qsTr("Audit Value")
 		singleVariable: 		true
 		allowedColumns: 		["scale"]
+		preferredFormat:		"currency"
+		preserveExact:			true
 		minNumericLevels:		1
 		info:					qsTr("A numeric variable that contains the audited (true) values of the items in the population.")
 	}

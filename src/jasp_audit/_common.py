@@ -7,10 +7,12 @@ calculations, number/percentage/monetary formatting, and shared footnotes.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from decimal import Decimal
 import math
 from typing import Any, Iterator
 
 import numpy as np
+import polars as pl
 import jasp
 
 
@@ -294,3 +296,98 @@ def safe_std(arr: np.ndarray) -> float:
     if len(arr) < 2:
         return float("nan")
     return float(np.std(arr, ddof=1))
+
+
+# ---------------------------------------------------------------------------
+# Exact Decimal128 & Currency ColumnMeta Helpers (Phase 5)
+# ---------------------------------------------------------------------------
+
+
+def currency_column_meta(data: jasp.Dataset | jasp.DatasetView | None, *cols: str) -> jasp.ColumnMeta | None:
+    """Return the first `ColumnMeta` with `semantic == 'currency'` across candidate columns."""
+    if data is None:
+        return None
+    for col in cols:
+        if not col or col not in data.columns:
+            continue
+        try:
+            meta = data.column_meta(col)
+        except Exception:
+            continue
+        if meta.semantic == "currency":
+            return meta
+    return None
+
+
+def currency_format_spec(data: jasp.Dataset | jasp.DatasetView | None, *cols: str) -> jasp.ColumnFormatSpec | None:
+    """Return `ColumnFormatSpec` when any candidate column has `semantic == 'currency'`, else `None`."""
+    meta = currency_column_meta(data, *cols)
+    if meta is None:
+        return None
+    return jasp.ColumnFormatSpec.from_column_meta(meta)
+
+
+def exact_decimal_sum(series: pl.Series, *, absolute: bool = False) -> tuple[float, str | None]:
+    """Compute exact base-10 Decimal sum when `series` is `pl.Decimal` (else float64 sum).
+
+    Returns `(float_value, exact_decimal_str_or_None)` so `Decimal('0.10') + Decimal('0.20')`
+    stays exact (`0.3` / `'0.30'`) with zero IEEE-754 accumulation drift.
+    """
+    if isinstance(series.dtype, pl.Decimal):
+        total = Decimal("0")
+        for v in series.drop_nulls().to_list():
+            if isinstance(v, Decimal):
+                total += abs(v) if absolute else v
+            elif v is not None:
+                d = Decimal(str(v))
+                total += abs(d) if absolute else d
+        return (float(total), format(total, "f"))
+    arr = series.drop_nulls().cast(pl.Float64).to_numpy()
+    if len(arr) == 0:
+        return (0.0, None)
+    val = float(np.sum(np.abs(arr))) if absolute else float(np.sum(arr))
+    return (val, None)
+
+
+def exact_decimal_strings(series: pl.Series) -> list[str] | None:
+    """Return exact base-10 decimal strings for a `pl.Decimal` column (for exact Benford digit extraction)."""
+    if not isinstance(series.dtype, pl.Decimal):
+        return None
+    out: list[str] = []
+    for v in series.to_list():
+        if v is None:
+            out.append("")
+        elif isinstance(v, Decimal):
+            out.append(format(v, "f"))
+        else:
+            out.append(str(v))
+    return out
+
+
+def exact_decimal_diffs(
+    book_series: pl.Series,
+    audit_series: pl.Series,
+) -> tuple[list[float], list[bool], float, str | None] | None:
+    """When either book or audit values is `pl.Decimal`, compute exact `book - audit` diffs and total."""
+    if not (isinstance(book_series.dtype, pl.Decimal) or isinstance(audit_series.dtype, pl.Decimal)):
+        return None
+    b_list = book_series.to_list()
+    a_list = audit_series.to_list()
+    diffs: list[float] = []
+    is_misstated: list[bool] = []
+    total_diff = Decimal("0")
+    for bv, av in zip(b_list, a_list):
+        if bv is None or av is None:
+            diffs.append(0.0)
+            is_misstated.append(False)
+            continue
+        bd = bv if isinstance(bv, Decimal) else Decimal(str(bv))
+        ad = av if isinstance(av, Decimal) else Decimal(str(av))
+        d = bd - ad
+        diffs.append(float(d))
+        if d != 0:
+            is_misstated.append(True)
+            total_diff += d
+        else:
+            is_misstated.append(False)
+    return (diffs, is_misstated, float(total_diff), format(total_diff, "f"))

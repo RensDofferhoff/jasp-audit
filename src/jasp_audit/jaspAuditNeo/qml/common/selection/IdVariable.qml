@@ -30,6 +30,7 @@ AssignedVariablesList
 	title:								qsTr("Item ID (required)")
 	singleVariable:						true
 	allowedColumns:						["nominal", "ordinal", "scale"]
+	preserveExact:						true
 	allowAnalysisOwnComputedColumns:	false
 	info:								qsTr("A unique non-missing identifier for every item in the population. The row number of the items is sufficient.")
 }
