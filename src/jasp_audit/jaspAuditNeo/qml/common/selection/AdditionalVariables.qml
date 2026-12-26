@@ -26,7 +26,7 @@ AssignedVariablesList
 	name:								"variables"
 	title: 								qsTr("Additional Variables (optional)")
 	Layout.preferredHeight: 			140 * preferencesModel.uiScale
-	allowedColumns: 					["scale", "ordinal", "nominal"]
+	allowedColumns: 					["scale", "ordinal", "nominal", "unstructured"]
 	allowAnalysisOwnComputedColumns: 	false
 	info:								qsTr("Any other variables that should be included in the sample.")
 }
