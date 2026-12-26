@@ -2382,7 +2382,10 @@ def repeated_test(
     uniq_vals, uniq_counts = np.unique(x, return_counts=True)
 
     # Assumption check: correlation between integer and decimal portions
-    if np.std(int_part) > 0 and np.std(dec_part) > 0:
+    if (
+        float(np.ptp(int_part)) > 1e-12 * max(1.0, float(np.max(np.abs(int_part))))
+        and float(np.ptp(dec_part)) > 1e-12 * max(1.0, float(np.max(np.abs(dec_part))))
+    ):
         r_res = stats.pearsonr(int_part, dec_part)
         r_val = float(r_res.statistic)
         p_cor = float(r_res.pvalue)
@@ -2399,39 +2402,71 @@ def repeated_test(
             max_dec = max(max_dec, len(s.split(".")[1]))
     max_dec = max(1, min(max_dec, 6))
     scale = 10**max_dec
-    scaled = np.rint(x * scale).astype(np.int64)
-
     if shuffle == "last":
         mod = 10
-        prefix = np.trunc(scaled / mod).astype(np.int64) * mod
-        suffix = scaled - prefix
     elif shuffle == "lasttwo":
         mod = 100 if max_dec >= 2 else 10
-        prefix = np.trunc(scaled / mod).astype(np.int64) * mod
-        suffix = scaled - prefix
     else:  # "all"
-        prefix = np.trunc(scaled / scale).astype(np.int64) * scale
-        suffix = scaled - prefix
+        mod = scale
+
+    max_abs = float(np.max(np.abs(x))) if x.size > 0 else 0.0
+    use_int64 = math.isfinite(max_abs) and (max_abs * float(scale) < 1e15)
 
     rng = np.random.default_rng(int(seed) & 0x7FFFFFFF)
     n_sim = max(100, int(samples))
     bs_af = np.empty(n_sim, dtype=np.float64)
     bs_ent = np.empty(n_sim, dtype=np.float64)
 
-    for i in range(n_sim):
-        if i % 250 == 0:
-            jasp.check_cancelled()
-        perm_suf = rng.permutation(suffix)
-        sim_vals = prefix + perm_suf
-        af_i, ent_i = _avg_freq_and_entropy(sim_vals)
-        bs_af[i] = af_i
-        bs_ent[i] = ent_i
+    if use_int64:
+        scaled = np.rint(x * scale).astype(np.int64)
+        prefix = np.trunc(scaled / mod).astype(np.int64) * mod
+        suffix = scaled - prefix
+
+        for i in range(n_sim):
+            if i % 250 == 0:
+                jasp.check_cancelled()
+            perm_suf = rng.permutation(suffix)
+            sim_vals = prefix + perm_suf
+            af_i, ent_i = _avg_freq_and_entropy(sim_vals)
+            bs_af[i] = af_i
+            bs_ent[i] = ent_i
+    else:
+        # Exact arbitrary-precision integer split when |x| * scale exceeds int64 range
+        prefix_objs: list[int] = []
+        suffix_objs: list[int] = []
+        for v in x.tolist():
+            ip = int(math.trunc(v))
+            frac_scaled = int(round((v - math.trunc(v)) * scale))
+            s_int = ip * scale + frac_scaled
+            q_int = int(s_int / mod) if abs(s_int) < (1 << 53) else (s_int // mod if s_int >= 0 else -((-s_int) // mod))
+            p_int = q_int * mod
+            prefix_objs.append(p_int)
+            suffix_objs.append(s_int - p_int)
+        suf_arr = np.asarray(suffix_objs, dtype=np.int64)
+
+        for i in range(n_sim):
+            if i % 250 == 0:
+                jasp.check_cancelled()
+            perm_suf = rng.permutation(suf_arr).tolist()
+            counts_map: dict[int, int] = {}
+            for p_int, s_val in zip(prefix_objs, perm_suf):
+                key = p_int + int(s_val)
+                counts_map[key] = counts_map.get(key, 0) + 1
+            counts = np.fromiter(counts_map.values(), dtype=np.float64)
+            af_i = float(np.sum(counts * counts) / n)
+            probs = counts / float(n)
+            ent_i = float(-np.sum(probs * np.log(probs)))
+            bs_af[i] = af_i
+            bs_ent[i] = ent_i
 
     p_af = float(np.mean(bs_af >= obs_af - 1e-12))
     p_ent = float(np.mean(bs_ent <= obs_ent + 1e-12))
 
     # Correlation between simulated AF and simulated entropy
-    if np.std(bs_af) > 0 and np.std(bs_ent) > 0:
+    if (
+        float(np.ptp(bs_af)) > 1e-12 * max(1.0, float(np.max(np.abs(bs_af))))
+        and float(np.ptp(bs_ent)) > 1e-12 * max(1.0, float(np.max(np.abs(bs_ent))))
+    ):
         sr = stats.pearsonr(bs_af, bs_ent)
         sim_r = float(sr.statistic)
         sim_p = float(sr.pvalue)
