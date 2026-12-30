@@ -60,7 +60,7 @@ def _step_digit_test(
 ) -> dict[str, Any]:
     df = view.to_polars(include_row_id=True).drop_nulls([val_col])
     exact_strs = exact_decimal_strings(df[val_col])
-    vals = df[val_col].cast(pl.Float64).to_numpy()
+    vals = jasp.series_to_numeric(df[val_col]).to_numpy()
     if not np.all(np.isfinite(vals)):
         raise ValueError("Selected variable contains non-finite values.")
     res = digit_test(

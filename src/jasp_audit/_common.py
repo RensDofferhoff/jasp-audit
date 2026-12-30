@@ -14,6 +14,8 @@ from typing import Any, Iterator
 import numpy as np
 import polars as pl
 import jasp
+import jasp_bayes
+import jasp_stats as js
 
 
 class _SectionCollector:
@@ -103,30 +105,16 @@ def format_pval_text(p: float, eps: float = 0.001) -> str:
 
 
 def format_bf_value(bf10: float, bf_type: str = "BF10") -> float:
-    """Convert BF10 to BF10, BF01, or logBF10."""
-    if bf10 is None or math.isnan(bf10):
+    """Convert BF10 to BF10, BF01, or logBF10 via `jasp_bayes.recode_bf`."""
+    if bf10 is None:
         return float("nan")
-    if bf_type == "BF01":
-        if bf10 == 0.0:
-            return float("inf")
-        if math.isinf(bf10):
-            return 0.0
-        return 1.0 / bf10
-    if bf_type == "logBF10":
-        if bf10 <= 0.0:
-            return float("-inf")
-        if math.isinf(bf10):
-            return float("inf")
-        return math.log(bf10)
-    return float(bf10)
+    norm_type = "LogBF10" if bf_type == "logBF10" else bf_type
+    return jasp_bayes.recode_bf(float(bf10), norm_type)
 
 
 def bf_column_title(bf_type: str = "BF10") -> str:
-    if bf_type == "BF01":
-        return "BF\u2080\u2081"
-    if bf_type == "logBF10":
-        return "Log(BF\u2081\u2080)"
-    return "BF\u2081\u2080"
+    norm_type = "LogBF10" if bf_type == "logBF10" else bf_type
+    return jasp_bayes.bf_header(norm_type)
 
 
 # ---------------------------------------------------------------------------
@@ -224,10 +212,8 @@ def add_arm_section(
 
 
 def safe_std(arr: np.ndarray) -> float:
-    """Sample standard deviation (ddof=1), returning NaN if len < 2."""
-    if len(arr) < 2:
-        return float("nan")
-    return float(np.std(arr, ddof=1))
+    """Sample standard deviation (ddof=1), returning NaN if len < 2 (via `jasp_stats.safe_std`)."""
+    return js.safe_std(arr, ddof=1)
 
 
 # ---------------------------------------------------------------------------
@@ -274,7 +260,7 @@ def exact_decimal_sum(series: pl.Series, *, absolute: bool = False) -> tuple[flo
                 d = Decimal(str(v))
                 total += abs(d) if absolute else d
         return (float(total), format(total, "f"))
-    arr = series.drop_nulls().cast(pl.Float64).to_numpy()
+    arr = jasp.series_to_numeric(series).drop_nulls().to_numpy()
     if len(arr) == 0:
         return (0.0, None)
     val = float(np.sum(np.abs(arr))) if absolute else float(np.sum(arr))

@@ -49,7 +49,7 @@ def _step_repeated_test(
     seed: int,
 ) -> dict[str, Any]:
     df = view.to_polars().drop_nulls([val_col])
-    arr = df[val_col].cast(pl.Float64).to_numpy()
+    arr = jasp.series_to_numeric(df[val_col]).to_numpy()
     if not np.all(np.isfinite(arr)):
         raise ValueError("Selected variable contains non-finite values.")
     return repeated_test(arr, shuffle=shuffle, samples=no_samples, seed=seed)

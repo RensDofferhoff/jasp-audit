@@ -19,7 +19,11 @@ import numpy as np
 from scipy import optimize, special, stats
 
 import jasp
-import jaspbayes_rs as jb
+import jasp_bayes
+import jasp_graphs as jg
+import jasp_stats as js
+
+jb = jasp_bayes.import_jaspbayes("jasp-audit Bayesian analyses")
 
 
 # ---------------------------------------------------------------------------
@@ -1124,8 +1128,7 @@ def _classical_estimator_evaluation(
 
     if method == "mpu":
         taints = np.where(book != 0.0, (book - audit) / book, 0.0)
-        mean_t = float(np.mean(taints))
-        sd_t = float(np.std(taints, ddof=1))
+        mean_t, sd_t = js.safe_mean_and_std(taints, ddof=1)
         fpc = math.sqrt((N_items - n) / (N_items - 1)) if (N_items > n and N_items > 1) else 1.0
         prec = t_crit * sd_t / math.sqrt(n) * fpc
         lb = 0.0 if alternative == "less" else (mean_t - prec)
@@ -1137,28 +1140,29 @@ def _classical_estimator_evaluation(
     if N <= 0 or B <= 0:
         raise ValueError(f"Method '{method}' requires positive population size (N_items) and value (N_units).")
     fpc = math.sqrt(max(0.0, (N - n) / max(1.0, N - 1.0)))
-    mean_b = float(np.mean(book))
-    mean_w = float(np.mean(audit))
-    sd_b = float(np.std(book, ddof=1))
-    sd_w = float(np.std(audit, ddof=1))
+    mean_b, sd_b = js.safe_mean_and_std(book, ddof=1)
+    mean_w, sd_w = js.safe_mean_and_std(audit, ddof=1)
 
     if method == "direct":
         w_hat = N * mean_w
         se = sd_w * (N / math.sqrt(n)) * fpc
     elif method == "difference":
         err = book - audit
-        mean_e = float(np.mean(err))
-        sd_e = float(np.std(err, ddof=1))
+        mean_e, sd_e = js.safe_mean_and_std(err, ddof=1)
         w_hat = B - N * mean_e
         se = sd_e * (N / math.sqrt(n)) * fpc
     elif method == "quotient":
-        r = float(np.corrcoef(book, audit)[0, 1]) if (sd_b > 0 and sd_w > 0) else 0.0
+        r = js.safe_corrcoef_pair(book, audit) if (sd_b > 0 and sd_w > 0) else 0.0
+        if not math.isfinite(r):
+            r = 0.0
         q = mean_w / mean_b if mean_b != 0 else 1.0
         s = math.sqrt(max(0.0, sd_w**2 - 2.0 * q * r * sd_b * sd_w + (q**2) * (sd_b**2)))
         w_hat = q * B
         se = s * (N / math.sqrt(n)) * fpc
     elif method == "regression":
-        r = float(np.corrcoef(book, audit)[0, 1]) if (sd_b > 0 and sd_w > 0) else 0.0
+        r = js.safe_corrcoef_pair(book, audit) if (sd_b > 0 and sd_w > 0) else 0.0
+        if not math.isfinite(r):
+            r = 0.0
         denom = float(np.sum((book - mean_b) ** 2))
         b1 = float(np.sum((book - mean_b) * (audit - mean_w)) / denom) if denom > 0 else 1.0
         s = sd_w * math.sqrt(max(0.0, 1.0 - r**2))
@@ -1684,7 +1688,7 @@ def evaluation_stratified(
         ts = np.array([strata_data[lv]["t"] for lv in strata_levels], dtype=np.float64)
         rates = np.clip(ts / np.maximum(1.0, ns), 1e-4, 1.0 - 1e-4)
         mu_pop = float(np.sum(weights * rates))
-        var_between = float(np.var(rates, ddof=1)) if S > 1 else 0.01
+        var_between = js.safe_var(rates, ddof=1) if S > 1 else 0.01
         # Estimate concentration kappa via method of moments (clamped to sensible range)
         kappa_hat = max(2.0, min(200.0, mu_pop * (1.0 - mu_pop) / max(1e-4, var_between) - 1.0))
         a_hier = max(0.5, mu_pop * kappa_hat)
@@ -1768,12 +1772,11 @@ def evaluation_stratified(
             pop_draws += weights[i] * stratum_draws_list[i]
         pop_mean = float(np.mean(pop_draws))
         pop_median = float(np.median(pop_draws))
-        # Smooth KDE/histogram mode
+        # Smooth FFT KDE mode via `jasp_graphs.fft_gaussian_kde`
         lo_d, hi_d = float(np.min(pop_draws)), float(np.max(pop_draws))
         if hi_d > lo_d + 1e-12:
-            kde = stats.gaussian_kde(pop_draws)
-            grid = np.linspace(lo_d, hi_d, 400)
-            pop_mode = float(grid[int(np.argmax(kde(grid)))])
+            x_kde, y_kde, _ = jg.fft_gaussian_kde(pop_draws, n_grid=512)
+            pop_mode = float(np.clip(x_kde[int(np.argmax(y_kde))], lo_d, hi_d))
         else:
             pop_mode = pop_mean
         if alternative == "less":
@@ -1941,8 +1944,7 @@ def classical_estimation(
     t_val = float(stats.t.ppf(1.0 - (1.0 - confidence) / 2.0, df=n - 1))
     fpc = math.sqrt(max(0.0, (N - n) / max(1.0, float(N - 1))))
 
-    mean_w = float(np.mean(audit_values))
-    sd_w = float(np.std(audit_values, ddof=1))
+    mean_w, sd_w = js.safe_mean_and_std(audit_values, ddof=1)
 
     if estimator == "mpu":
         point_est = N * mean_w
@@ -1951,23 +1953,25 @@ def classical_estimation(
     else:
         if book_values is None:
             raise ValueError("Book values are required for difference, ratio, and regression estimators.")
-        mean_b = float(np.mean(book_values))
-        sd_b = float(np.std(book_values, ddof=1))
+        mean_b, sd_b = js.safe_mean_and_std(book_values, ddof=1)
         if estimator == "difference":
             err = book_values - audit_values
-            mean_e = float(np.mean(err))
-            sd_e = float(np.std(err, ddof=1))
+            mean_e, sd_e = js.safe_mean_and_std(err, ddof=1)
             point_est = B - N * mean_e
             s_eff = sd_e
             extra = {"mean_e": mean_e, "sd_e": sd_e}
         elif estimator == "ratio":
-            r = float(np.corrcoef(book_values, audit_values)[0, 1]) if (sd_b > 0 and sd_w > 0) else 0.0
+            r = js.safe_corrcoef_pair(book_values, audit_values) if (sd_b > 0 and sd_w > 0) else 0.0
+            if not math.isfinite(r):
+                r = 0.0
             q = mean_w / mean_b if mean_b != 0 else 1.0
             s_eff = math.sqrt(max(0.0, sd_w**2 - 2.0 * q * r * sd_b * sd_w + (q**2) * (sd_b**2)))
             point_est = q * B
             extra = {"mean_b": mean_b, "sd_b": sd_b, "mean_w": mean_w, "sd_w": sd_w, "r": r, "q": q}
         elif estimator == "regression":
-            r = float(np.corrcoef(book_values, audit_values)[0, 1]) if (sd_b > 0 and sd_w > 0) else 0.0
+            r = js.safe_corrcoef_pair(book_values, audit_values) if (sd_b > 0 and sd_w > 0) else 0.0
+            if not math.isfinite(r):
+                r = 0.0
             denom = float(np.sum(book_values**2) - (np.sum(book_values) ** 2) / n)
             b1 = float((np.sum(book_values * audit_values) - n * mean_b * mean_w) / denom) if denom != 0 else 1.0
             s_eff = sd_w * math.sqrt(max(0.0, 1.0 - r**2))
@@ -2042,8 +2046,8 @@ def bayesian_estimation(
     has_proper_prior = (prior_setup != "priorDefault") and (kappa_0 > 0.0 and nu_0 > 0.0 and sigma2_0 > 0.0)
 
     if estimator == "mpu":
-        y_bar = float(np.mean(y))
-        var_y = float(np.var(y, ddof=1))
+        y_bar = js.safe_mean(y)
+        var_y = js.safe_var(y, ddof=1)
         mu_n = (kappa_0 * mu_0 + n * y_bar) / (kappa_0 + n)
         kappa_n = kappa_0 + n
         nu_n = nu_0 + n
@@ -2059,8 +2063,8 @@ def bayesian_estimation(
             raise ValueError("Book values are required for difference estimator.")
         x = np.asarray(book_values, dtype=np.float64)
         e = y - x
-        e_bar = float(np.mean(e))
-        var_e = float(np.var(e, ddof=1))
+        e_bar = js.safe_mean(e)
+        var_e = js.safe_var(e, ddof=1)
         mu_n = (kappa_0 * mu_0 + n * e_bar) / (kappa_0 + n)
         kappa_n = kappa_0 + n
         nu_n = nu_0 + n
@@ -2076,8 +2080,8 @@ def bayesian_estimation(
             raise ValueError("Book values are required for ratio estimator.")
         x = np.asarray(book_values, dtype=np.float64)
         q = y / x
-        q_bar = float(np.mean(q))
-        var_q = float(np.var(q, ddof=1))
+        q_bar = js.safe_mean(q)
+        var_q = js.safe_var(q, ddof=1)
         mu_n = (kappa_0 * mu_0 + n * q_bar) / (kappa_0 + n)
         kappa_n = kappa_0 + n
         nu_n = nu_0 + n

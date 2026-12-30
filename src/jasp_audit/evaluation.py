@@ -10,7 +10,10 @@ import polars as pl
 from scipy import stats
 
 import jasp
-import jaspbayes_rs as jb
+import jasp_bayes
+import jasp_stats as js
+
+jb = jasp_bayes.import_jaspbayes("audit evaluation")
 
 from ._common import (
     audit_section,
@@ -200,7 +203,7 @@ def _step_eval_data(
                 )
             mat_val = float(materiality_abs_val) / N_units_eff
 
-    audit_arr = sample_df[audit_col].cast(pl.Float64).to_numpy()
+    audit_arr = jasp.series_to_numeric(sample_df[audit_col]).to_numpy()
     unique_audit = set(np.unique(audit_arr).tolist())
     is_binary = unique_audit.issubset({0.0, 1.0}) and (not val_col or val_col not in sample_df.columns or unique_audit.issubset({0.0, 1.0}))
     # Careful: if book values are given and audit values are monetary (not just 0/1), treat as continuous
@@ -214,7 +217,7 @@ def _step_eval_data(
         if (times_col and times_col in sample_df.columns)
         else np.ones(sample_df.height, dtype=np.int64)
     )
-    book_arr = sample_df[val_col].cast(pl.Float64).to_numpy() if (val_col and val_col in sample_df.columns) else None
+    book_arr = jasp.series_to_numeric(sample_df[val_col]).to_numpy() if (val_col and val_col in sample_df.columns) else None
     dec_diffs = (
         exact_decimal_diffs(sample_df[val_col], sample_df[audit_col])
         if (not is_binary and val_col and val_col in sample_df.columns)
@@ -248,13 +251,13 @@ def _step_eval_data(
         weights_list: list[float] = []
         for lv in present_levels:
             sdf = sample_df.filter(pl.col(stratum_col).cast(pl.Utf8) == lv)
-            a_s = sdf[audit_col].cast(pl.Float64).to_numpy()
+            a_s = jasp.series_to_numeric(sdf[audit_col]).to_numpy()
             tm_s = (
                 sdf[times_col].cast(pl.Int64).to_numpy()
                 if (times_col and times_col in sdf.columns)
                 else np.ones(sdf.height, dtype=np.int64)
             )
-            b_s = sdf[val_col].cast(pl.Float64).to_numpy() if (val_col and val_col in sdf.columns) else None
+            b_s = jasp.series_to_numeric(sdf[val_col]).to_numpy() if (val_col and val_col in sdf.columns) else None
             if is_binary:
                 n_s = int(np.sum(tm_s))
                 x_s = int(np.sum((a_s == 1.0) * tm_s))
@@ -812,7 +815,7 @@ def render_evaluation_stage(
                 jasp.TableColumn(key="pvalue", label="p", type="pvalue"),
                 jasp.TableColumn(key="bayesfactor", label="BF\u208b\u2080", type="number"),
             ]
-            if len(tnt_nz) >= 3 and np.std(bv_nz) > 0 and np.std(tnt_nz) > 0:
+            if len(tnt_nz) >= 3 and js.safe_std(bv_nz, ddof=0) > 0 and js.safe_std(tnt_nz, ddof=0) > 0:
                 r_res = stats.pearsonr(bv_nz, tnt_nz, alternative="less")
                 r_est = float(r_res.statistic)
                 # Fisher-z one-sided upper bound

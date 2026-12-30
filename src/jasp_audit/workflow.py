@@ -12,6 +12,7 @@ import numpy as np
 import polars as pl
 
 import jasp
+import jasp_stats as js
 
 from ._common import (
     add_arm_section,
@@ -50,14 +51,15 @@ def _step_procedure_summary(
         ser = df[val_col]
         n_units_val, n_units_exact = exact_decimal_sum(ser, absolute=False)
         n_units_abs, _ = exact_decimal_sum(ser, absolute=True)
-        vals = ser.cast(pl.Float64).to_numpy()
+        vals = jasp.series_to_numeric(ser).to_numpy()
         out["book_values"] = vals
         out["N_units"] = n_units_val
         out["N_units_exact"] = n_units_exact
         out["N_units_abs"] = n_units_abs
-        out["mean"] = float(np.mean(vals)) if len(vals) > 0 else float("nan")
-        out["sd"] = float(np.std(vals, ddof=1)) if len(vals) > 1 else float("nan")
-        q1, q2, q3 = np.quantile(vals, [0.25, 0.50, 0.75]) if len(vals) > 0 else (float("nan"),) * 3
+        mean_v, sd_v = js.safe_mean_and_std(vals, ddof=1)
+        out["mean"] = mean_v
+        out["sd"] = sd_v
+        q1, q2, q3 = js.r_quantile(vals, [0.25, 0.50, 0.75], qtype=7).tolist() if len(vals) > 0 else (float("nan"),) * 3
         out["quartiles"] = (float(q1), float(q2), float(q3))
     return out
 

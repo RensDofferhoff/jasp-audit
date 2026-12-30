@@ -14,6 +14,7 @@ import numpy as np
 import polars as pl
 
 import jasp
+import jasp_stats as js
 
 from ._common import audit_section, currency_format_spec, display_col_name, exact_decimal_sum
 from ._jfa_engine import selection
@@ -44,8 +45,8 @@ def _step_selection(
     if len(ids_str) != len(set(ids_str)):
         raise ValueError("You must specify unique item IDs. The row numbers of the data set are sufficient.")
 
-    values_arr = df[val_col].cast(pl.Float64).to_numpy() if val_col else None
-    rank_arr = df[rank_col].cast(pl.Float64).to_numpy() if rank_col else None
+    values_arr = jasp.series_to_numeric(df[val_col]).to_numpy() if val_col else None
+    rank_arr = jasp.series_to_numeric(df[rank_col]).to_numpy() if rank_col else None
 
     sel = selection(
         n_rows=df.height,
@@ -246,12 +247,12 @@ def render_selection_stage(
                     "maximum": None,
                 }
                 if ser.dtype.is_numeric():
-                    arr = ser.drop_nulls().cast(pl.Float64).to_numpy()
+                    arr = jasp.series_to_numeric(ser).drop_nulls().to_numpy()
                     if len(arr) > 0:
-                        row_d["mean"] = float(np.mean(arr))
+                        row_d["mean"] = js.safe_mean(arr)
                         row_d["median"] = float(np.median(arr))
-                        row_d["sd"] = float(np.std(arr, ddof=1)) if len(arr) > 1 else None
-                        row_d["var"] = float(np.var(arr, ddof=1)) if len(arr) > 1 else None
+                        row_d["sd"] = js.safe_std(arr, ddof=1) if len(arr) > 1 else None
+                        row_d["var"] = js.safe_var(arr, ddof=1) if len(arr) > 1 else None
                         mn, mx = float(np.min(arr)), float(np.max(arr))
                         row_d["range"] = mx - mn
                         row_d["minimum"] = mn
@@ -301,7 +302,7 @@ def render_selection_stage(
 
             order_pos = np.arange(sel_df.height, dtype=np.int64)
             if table_sample_sort and val_col and val_col in sel_df.columns:
-                v_arr = sel_df[val_col].cast(pl.Float64).to_numpy()
+                v_arr = jasp.series_to_numeric(sel_df[val_col]).to_numpy()
                 order_pos = np.argsort(-v_arr if table_sample_sort_order == "descending" else v_arr, kind="mergesort")
 
             sample_rows: list[dict[str, Any]] = []

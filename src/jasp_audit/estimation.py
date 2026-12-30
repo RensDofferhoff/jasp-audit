@@ -55,8 +55,8 @@ def _step_classical_estimation(
 ) -> dict[str, Any]:
     cols = [c for c in [book_col, audit_col] if c]
     df = view.to_polars(include_row_id=True).drop_nulls(cols)
-    audit_arr = df[audit_col].cast(pl.Float64).to_numpy()
-    book_arr = df[book_col].cast(pl.Float64).to_numpy() if book_col else None
+    audit_arr = jasp.series_to_numeric(df[audit_col]).to_numpy()
+    book_arr = jasp.series_to_numeric(df[book_col]).to_numpy() if book_col else None
     if not np.all(np.isfinite(audit_arr)) or (book_arr is not None and not np.all(np.isfinite(book_arr))):
         raise ValueError("Variables contain non-finite values.")
     res = classical_estimation(
@@ -92,8 +92,8 @@ def _step_bayesian_estimation(
 ) -> dict[str, Any]:
     cols = [c for c in [book_col, audit_col] if c]
     df = view.to_polars(include_row_id=True).drop_nulls(cols)
-    audit_arr = df[audit_col].cast(pl.Float64).to_numpy()
-    book_arr = df[book_col].cast(pl.Float64).to_numpy() if book_col else None
+    audit_arr = jasp.series_to_numeric(df[audit_col]).to_numpy()
+    book_arr = jasp.series_to_numeric(df[book_col]).to_numpy() if book_col else None
     if not np.all(np.isfinite(audit_arr)) or (book_arr is not None and not np.all(np.isfinite(book_arr))):
         raise ValueError("Variables contain non-finite values.")
     res = bayesian_estimation(

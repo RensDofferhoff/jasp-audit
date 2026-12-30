@@ -20,6 +20,7 @@ import polars as pl
 from scipy import stats
 
 import jasp_graphs as jg
+import jasp_stats as js
 
 
 def _axis_for_meta(meta: Any, fallback_title: str) -> tuple[str, alt.Axis | None]:
@@ -47,7 +48,13 @@ def plot_book_distribution(
 ) -> alt.Chart:
     vals = np.asarray(values, dtype=np.float64)
     vals = vals[np.isfinite(vals)]
-    counts, edges = np.histogram(vals, bins=min(20, max(5, int(np.sqrt(len(vals))))))
+    edges, _ = jg.histogram_bin_edges(
+        vals,
+        bin_width_type="manual",
+        manual_bins=min(20, max(5, int(np.sqrt(len(vals))))),
+        use_pretty=False,
+    )
+    counts, _ = np.histogram(vals, bins=edges)
     x_title, x_axis = _axis_for_meta(value_meta, value_label)
     x_axis_kw: dict[str, Any] = {"axis": x_axis} if x_axis is not None else {}
     hist_df = pl.DataFrame(
@@ -359,9 +366,8 @@ def plot_audit_prior_posterior(
     if post_desc is not None:
         if post_desc.get("density") == "MCMC" and "draws" in posterior:
             draws = np.asarray(posterior["draws"], dtype=np.float64)
-            if np.std(draws) > 1e-12:
-                kde = stats.gaussian_kde(draws)
-                po_y = kde(grid)
+            if js.safe_std(draws, ddof=0) > 1e-12:
+                po_y = jg.gaussian_kde(draws, grid)
             else:
                 po_y = np.zeros_like(grid)
         elif likelihood == "poisson":
@@ -706,9 +712,11 @@ def plot_book_audit_scatter(
 
     layers: list[alt.Chart] = [diag, pts]
 
-    if show_correlation and len(bv) >= 2 and np.std(bv) > 0:
+    if show_correlation and len(bv) >= 2 and js.safe_std(bv, ddof=0) > 0:
         slope, intercept = np.polyfit(bv, av, 1)
-        r_val = float(np.corrcoef(bv, av)[0, 1]) if np.std(av) > 0 else 0.0
+        r_val = js.safe_corrcoef_pair(bv, av) if js.safe_std(av, ddof=0) > 0 else 0.0
+        if not math.isfinite(r_val):
+            r_val = 0.0
         reg_df = pl.DataFrame({"x": [lo, hi], "y": [float(intercept + slope * lo), float(intercept + slope * hi)]})
         layers.append(
             alt.Chart(reg_df)
@@ -995,7 +1003,13 @@ def plot_number_bunching_sim(
     if len(sim) == 0 or float(np.max(sim) - np.min(sim)) <= 1e-12:
         df = pl.DataFrame({"bin_start": [observed - 0.5], "bin_end": [observed + 0.5], "count": [float(len(sim))]})
     else:
-        counts, edges = np.histogram(sim, bins=min(25, max(8, int(np.sqrt(len(sim))))))
+        edges, _ = jg.histogram_bin_edges(
+            sim,
+            bin_width_type="manual",
+            manual_bins=min(25, max(8, int(np.sqrt(len(sim))))),
+            use_pretty=False,
+        )
+        counts, _ = np.histogram(sim, bins=edges)
         df = pl.DataFrame(
             {
                 "bin_start": edges[:-1].tolist(),
@@ -1165,8 +1179,8 @@ def plot_fairness_posterior(
     rows: list[dict[str, Any]] = []
     order: list[str] = ["Prior"]
     pr_clean = lor_prior[np.isfinite(lor_prior)]
-    if len(pr_clean) > 5 and np.std(pr_clean) > 1e-9:
-        pr_y = stats.gaussian_kde(pr_clean)(grid)
+    if len(pr_clean) > 5 and js.safe_std(pr_clean, ddof=0) > 1e-9:
+        pr_y = jg.gaussian_kde(pr_clean, grid)
     else:
         pr_y = stats.norm.pdf(grid, 0.0, 1.0)
     for xv, yv in zip(grid.tolist(), pr_y.tolist()):
@@ -1175,8 +1189,8 @@ def plot_fairness_posterior(
     for g, arr in lor_post.items():
         order.append(g)
         c = arr[np.isfinite(arr)]
-        if len(c) > 5 and np.std(c) > 1e-9:
-            y = stats.gaussian_kde(c)(grid)
+        if len(c) > 5 and js.safe_std(c, ddof=0) > 1e-9:
+            y = jg.gaussian_kde(c, grid)
         else:
             y = np.zeros_like(grid)
         for xv, yv in zip(grid.tolist(), y.tolist()):
