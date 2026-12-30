@@ -33,7 +33,7 @@ Let $n$ denote sample size (sampling units), $x$ the number of misstated items, 
 ```math
 \mathrm{BF}_{10} =
 \begin{cases}
-\dfrac{P(H_1 \mid \text{data}) / P(H_0 \mid \text{data})}{P(H_1) / P(H_0)}, & \text{one-sided } (\text{`less`}: \theta < M;\ \text{`greater`}: \theta > M), \\[10pt]
+\dfrac{P(H_1 \mid \text{data}) / P(H_0 \mid \text{data})}{P(H_1) / P(H_0)}, & \text{one-sided } (\text{less}: \theta < M;\ \text{greater}: \theta > M), \\[10pt]
 \dfrac{p_{\mathrm{prior}}(\theta = M)}{p_{\mathrm{post}}(\theta = M)}, & \text{two-sided (Savage–Dickey density ratio at } M\text{)},
 \end{cases}
 \tag{1}
