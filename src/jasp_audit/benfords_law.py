@@ -11,21 +11,17 @@ from typing import Any
 
 import numpy as np
 import polars as pl
-from pydantic import BaseModel, ConfigDict, model_validator
 
 import jasp
 
 from ._common import (
     audit_section,
     bf_column_title,
-    coerce_prob,
-    coerce_single_var,
     currency_format_spec,
     display_col_name,
     exact_decimal_strings,
     format_bf_value,
     format_pval_text,
-    make_footnotes,
 )
 from ._jfa_engine import digit_test
 from ._plots import (
@@ -35,36 +31,22 @@ from ._plots import (
 )
 
 
-class BenfordsLawOptions(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
-
-    values: str = jasp.Var(min_numeric_levels=1)
-    confidence: float = 0.95
-    distribution: str = "benford"
-    digits: str = "first"
-    bayesFactorType: str = "BF10"
-    explanatoryText: bool = True
-    summaryTable: bool = True
-    confidenceInterval: bool = False
-    expectedCounts: bool = False
-    matchTable: bool = False
-    match: int = 1
-    benfordsLawPlot: bool = False
-    robustnessPlot: bool = False
-    sequentialPlot: bool = False
-    concentration: float = 1.0
-
-    @model_validator(mode="before")
-    @classmethod
-    def _unwrap(cls, raw: Any) -> Any:
-        if not isinstance(raw, dict):
-            return raw
-        d = dict(raw)
-        if "values" in d:
-            d["values"] = coerce_single_var(d["values"])
-        if "confidence" in d:
-            d["confidence"] = coerce_prob(d["confidence"], default=0.95)
-        return d
+class BenfordsLawOptions(jasp.OptionsModel):
+    values: jasp.QmlVar = jasp.Var(min_numeric_levels=1)
+    confidence: jasp.QmlCI = 0.95
+    distribution: jasp.QmlStr = "benford"
+    digits: jasp.QmlStr = "first"
+    bayesFactorType: jasp.QmlStr = "BF10"
+    explanatoryText: jasp.QmlBool = True
+    summaryTable: jasp.QmlBool = True
+    confidenceInterval: jasp.QmlBool = False
+    expectedCounts: jasp.QmlBool = False
+    matchTable: jasp.QmlBool = False
+    match: jasp.QmlInt = 1
+    benfordsLawPlot: jasp.QmlBool = False
+    robustnessPlot: jasp.QmlBool = False
+    sequentialPlot: jasp.QmlBool = False
+    concentration: jasp.QmlFloat = 1.0
 
 
 @jasp.step(cache="auto", max_rows=500_000)
@@ -183,7 +165,7 @@ def run_benfords_law(data: jasp.Dataset, opts: BenfordsLawOptions) -> jasp.Repor
             f"Omnibus Test - {dist_title}",
             columns=omni_cols,
             rows=omni_rows,
-            footnotes=make_footnotes(omni_fns, prefix="benf_omni_fn"),
+            footnotes=omni_fns,
         )
 
         # Table 2: Frequency Table
@@ -225,7 +207,7 @@ def run_benfords_law(data: jasp.Dataset, opts: BenfordsLawOptions) -> jasp.Repor
                         rr["exp_count"] = pr["exp_count"]
                     f_rows.append(rr)
                 f_fns.append("Per-digit Bayes factors use a Beta(1, 1) prior; p-values and CIs use exact binomial tests.")
-            sec.table("frequency_table", "Frequency Table", columns=f_cols, rows=f_rows, footnotes=make_footnotes(f_fns, prefix="benf_freq_fn"))
+            sec.table("frequency_table", "Frequency Table", columns=f_cols, rows=f_rows, footnotes=f_fns)
 
         # Table 3: Matched Rows
         if opts.matchTable:
@@ -251,7 +233,7 @@ def run_benfords_law(data: jasp.Dataset, opts: BenfordsLawOptions) -> jasp.Repor
                 f"Rows Matched to {digit_col_title} {opts.match}",
                 columns=m_cols,
                 rows=m_rows,
-                footnotes=make_footnotes(m_fns, prefix="benf_match_fn"),
+                footnotes=m_fns,
             )
 
         # Plots

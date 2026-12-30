@@ -10,52 +10,34 @@ from typing import Any
 
 import numpy as np
 import polars as pl
-from pydantic import BaseModel, ConfigDict, model_validator
 
 import jasp
 
 from ._common import (
     audit_section,
-    coerce_prob,
-    coerce_single_var,
     currency_column_meta,
     currency_format_spec,
     display_col_name,
     format_pval_text,
-    make_footnotes,
 )
 from ._jfa_engine import repeated_test
 from ._plots import plot_number_bunching_sim, plot_number_bunching_values
 
 
-class NumberBunchingOptions(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
-
-    values: str = jasp.Var(min_numeric_levels=1)
-    avgFrequency: bool = True
-    entropy: bool = False
-    shuffle: str = "lasttwo"
-    explanatoryText: bool = True
-    confidence: float = 0.95
-    correlationTable: bool = True
-    summaryTable: bool = False
-    numberBunchingSimulationPlots: bool = False
-    numberBunchingHistogram: bool = False
-    noHeads: int = 0
-    noSamples: int = 500
-    seed: int = 1
-
-    @model_validator(mode="before")
-    @classmethod
-    def _unwrap(cls, raw: Any) -> Any:
-        if not isinstance(raw, dict):
-            return raw
-        d = dict(raw)
-        if "values" in d:
-            d["values"] = coerce_single_var(d["values"])
-        if "confidence" in d:
-            d["confidence"] = coerce_prob(d["confidence"], default=0.95)
-        return d
+class NumberBunchingOptions(jasp.OptionsModel):
+    values: jasp.QmlVar = jasp.Var(min_numeric_levels=1)
+    avgFrequency: jasp.QmlBool = True
+    entropy: jasp.QmlBool = False
+    shuffle: jasp.QmlStr = "lasttwo"
+    explanatoryText: jasp.QmlBool = True
+    confidence: jasp.QmlCI = 0.95
+    correlationTable: jasp.QmlBool = True
+    summaryTable: jasp.QmlBool = False
+    numberBunchingSimulationPlots: jasp.QmlBool = False
+    numberBunchingHistogram: jasp.QmlBool = False
+    noHeads: jasp.QmlInt = 0
+    noSamples: jasp.QmlInt = 500
+    seed: jasp.QmlInt = 1
 
 
 @jasp.step(cache="auto", max_rows=500_000)
@@ -141,10 +123,9 @@ def run_number_bunching(data: jasp.Dataset, opts: NumberBunchingOptions) -> jasp
             "Repeated Values Test",
             columns=t_cols,
             rows=t_rows,
-            footnotes=make_footnotes(
-                [f"Displayed p-values are one-sided and computed from {opts.noSamples} shuffled samples."],
-                prefix="nb_test_fn",
-            ),
+            footnotes=[
+                f"Displayed p-values are one-sided and computed from {opts.noSamples} shuffled samples."
+            ],
         )
 
         # Table 2: Assumption Checks
@@ -187,7 +168,7 @@ def run_number_bunching(data: jasp.Dataset, opts: NumberBunchingOptions) -> jasp
                 "Assumption Checks",
                 columns=c_cols,
                 rows=c_rows,
-                footnotes=make_footnotes(["Two-sided test against H\u2080: r = 0."], prefix="nb_cor_fn"),
+                footnotes=["Two-sided test against H\u2080: r = 0."],
             )
 
         # Table 3: Frequency Table of Unique Values

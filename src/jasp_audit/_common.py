@@ -58,64 +58,8 @@ def audit_section(report: jasp.Report, sec_id: str, title: str) -> Iterator[_Sec
 
 
 # ---------------------------------------------------------------------------
-# QML envelope unwrapping & normalization helpers
+# Numeric conversion, D11 decoding & formatting helpers
 # ---------------------------------------------------------------------------
-
-
-def unwrap_qml(value: Any) -> Any:
-    """Unwrap Classic/NEO QML `{value, types}` or `{value, optionKey}` dicts."""
-    if isinstance(value, dict) and "value" in value:
-        return value["value"]
-    return value
-
-
-def coerce_single_var(value: Any) -> str:
-    """Coerce a single AssignedVariablesList / DropDown value to a string."""
-    v = unwrap_qml(value)
-    if isinstance(v, (list, tuple)):
-        v = v[0] if v else ""
-    if v is None:
-        return ""
-    return str(v)
-
-
-def coerce_var_list(value: Any) -> list[str]:
-    """Coerce an AssignedVariablesList multi-variable value to a list[str]."""
-    v = unwrap_qml(value)
-    if v is None or v == "":
-        return []
-    if isinstance(v, str):
-        return [v] if v else []
-    if isinstance(v, (list, tuple)):
-        out: list[str] = []
-        for item in v:
-            s = coerce_single_var(item)
-            if s:
-                out.append(s)
-        return out
-    return [str(v)]
-
-
-def coerce_prob(value: Any, *, default: float = 0.95) -> float:
-    """Normalize a QML CIField or PercentField value to (0, 1) proportion."""
-    v = unwrap_qml(value)
-    if v is None or v == "":
-        return default
-    f = float(v)
-    if f > 1.0:
-        f = f / 100.0
-    return f
-
-
-def coerce_percent_or_prop(value: Any, *, default: float = 0.0) -> float:
-    """Normalize a PercentField (0..100 or 0..1) into proportion [0, 1]."""
-    v = unwrap_qml(value)
-    if v is None or v == "":
-        return default
-    f = float(v)
-    if f > 1.0:
-        f = f / 100.0
-    return f
 
 
 def safe_float(val: Any) -> float | None:
@@ -183,15 +127,6 @@ def bf_column_title(bf_type: str = "BF10") -> str:
     if bf_type == "logBF10":
         return "Log(BF\u2081\u2080)"
     return "BF\u2081\u2080"
-
-
-def make_footnotes(messages: list[str], prefix: str = "fn") -> list[jasp.Footnote]:
-    """Create a deduplicated list of jasp.Footnote nodes."""
-    out: list[jasp.Footnote] = []
-    for idx, msg in enumerate(messages):
-        if msg:
-            out.append(jasp.Footnote(id=f"{prefix}_{idx}", text=jasp.decode(msg)))
-    return out
 
 
 # ---------------------------------------------------------------------------
@@ -282,12 +217,9 @@ def add_arm_section(
                     jasp.TableColumn(key="car", label="Analytical risk", type="number"),
                 ],
                 rows=arm["table_rows"],
-                footnotes=make_footnotes(
-                    [
-                        f"Selected levels: Inherent risk = {ir_c}, Control risk = {cr_c}, Analytical risk = {car_c}."
-                    ],
-                    prefix=f"{section_id}_fn",
-                ),
+                footnotes=[
+                    f"Selected levels: Inherent risk = {ir_c}, Control risk = {cr_c}, Analytical risk = {car_c}."
+                ],
             )
 
 

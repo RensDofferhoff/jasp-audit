@@ -7,7 +7,7 @@ from typing import Any
 
 import jasp
 
-from ._common import add_arm_section, audit_section, compute_audit_risk_model, make_footnotes
+from ._common import add_arm_section, audit_section, compute_audit_risk_model
 from ._jfa_engine import audit_prior, planning_bayesian, planning_classical
 from ._plots import (
     plot_audit_prior_posterior,
@@ -217,7 +217,7 @@ def build_prior_posterior_table(
             km = int(math.ceil(materiality * N_units)) if N_units > 0 else 0
             fns.append(f"H\u208b: \u03b8 < {km} vs. H\u208a: \u03b8 \u2265 {km}.")
 
-    sec.table(node_id, title, columns=cols, rows=[row_pr, row_po, row_sh], footnotes=make_footnotes(fns, prefix=f"{node_id}_fn"))
+    sec.table(node_id, title, columns=cols, rows=[row_pr, row_po, row_sh], footnotes=fns)
 
 
 def run_planning_stage(
@@ -478,7 +478,7 @@ def run_planning_stage(
                 else:
                     fns.append(f"Based on this sample size, the selection interval spans {N_units / plan_state['n']:.2f} units.")
 
-        sec.table("planning_summary", "Planning Summary", columns=cols, rows=[row], footnotes=make_footnotes(fns, prefix="plan_fn"))
+        sec.table("planning_summary", "Planning Summary", columns=cols, rows=[row], footnotes=fns)
 
         if plan_state is None:
             return None

@@ -6,59 +6,40 @@ from typing import Any
 
 import numpy as np
 import polars as pl
-from pydantic import BaseModel, ConfigDict, model_validator
 
 import jasp
 
 from ._common import (
     audit_section,
-    coerce_prob,
-    coerce_single_var,
     currency_column_meta,
     currency_format_spec,
     display_col_name,
     exact_decimal_sum,
-    make_footnotes,
 )
 from ._jfa_engine import bayesian_estimation, classical_estimation
 from ._plots import plot_book_audit_scatter, plot_estimation_prior_posterior
 
 
-class ClassicalEstimationOptions(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
-
-    bookValues: str = jasp.Var(min_numeric_levels=1)
-    auditValues: str = jasp.Var(min_numeric_levels=1)
-    confidence: float = 0.95
-    populationSize: int = 0
-    populationValue: float = 0.0
-    estimator: str = "regression"
-    explanatoryText: bool = True
-    requiredSampleSizeTable: bool = False
-    requiredUncertainty: float = 1000.0
-    correlationPlot: bool = False
-
-    @model_validator(mode="before")
-    @classmethod
-    def _unwrap(cls, raw: Any) -> Any:
-        if not isinstance(raw, dict):
-            return raw
-        d = dict(raw)
-        for k in ("bookValues", "auditValues"):
-            if k in d:
-                d[k] = coerce_single_var(d[k])
-        if "confidence" in d:
-            d["confidence"] = coerce_prob(d["confidence"], default=0.95)
-        return d
+class ClassicalEstimationOptions(jasp.OptionsModel):
+    bookValues: jasp.QmlVar = jasp.Var(min_numeric_levels=1)
+    auditValues: jasp.QmlVar = jasp.Var(min_numeric_levels=1)
+    confidence: jasp.QmlCI = 0.95
+    populationSize: jasp.QmlInt = 0
+    populationValue: jasp.QmlFloat = 0.0
+    estimator: jasp.QmlStr = "regression"
+    explanatoryText: jasp.QmlBool = True
+    requiredSampleSizeTable: jasp.QmlBool = False
+    requiredUncertainty: jasp.QmlFloat = 1000.0
+    correlationPlot: jasp.QmlBool = False
 
 
 class BayesianEstimationOptions(ClassicalEstimationOptions):
-    priorSetup: str = "priorDefault"
-    priorMu: float = 0.0
-    priorKappa: float = 0.0
-    priorSigma2: float = 0.0
-    priorNu: float = -1.0
-    priorAndPosteriorPlot: bool = False
+    priorSetup: jasp.QmlStr = "priorDefault"
+    priorMu: jasp.QmlFloat = 0.0
+    priorKappa: jasp.QmlFloat = 0.0
+    priorSigma2: jasp.QmlFloat = 0.0
+    priorNu: jasp.QmlFloat = -1.0
+    priorAndPosteriorPlot: jasp.QmlBool = False
 
 
 @jasp.step(cache="auto", max_rows=500_000)
@@ -174,7 +155,7 @@ def run_classical_estimation(data: jasp.Dataset, opts: ClassicalEstimationOption
             if opts.estimator == "mpu"
             else "Please specify the population size, population value, and your sample variables."
         )
-        report.table("estimation_table", title, columns=cols, rows=[], footnotes=make_footnotes([fn], prefix="est_fn"))
+        report.table("estimation_table", title, columns=cols, rows=[], footnotes=[fn])
         return report
 
     needed = [c for c in [opts.bookValues, opts.auditValues] if c and c in data.columns]
@@ -226,7 +207,7 @@ def run_classical_estimation(data: jasp.Dataset, opts: ClassicalEstimationOption
                 "upper": res["upper"],
             }
         ],
-        footnotes=make_footnotes(fns, prefix="est_fn"),
+        footnotes=fns,
     )
 
     if opts.requiredSampleSizeTable:
@@ -291,7 +272,7 @@ def run_bayesian_estimation(data: jasp.Dataset, opts: BayesianEstimationOptions)
             if opts.estimator == "mpu"
             else "Please specify the population size, population value, and your sample variables."
         )
-        report.table("bayesian_estimation_table", title, columns=cols, rows=[], footnotes=make_footnotes([fn], prefix="best_fn"))
+        report.table("bayesian_estimation_table", title, columns=cols, rows=[], footnotes=[fn])
         return report
 
     needed = [c for c in [opts.bookValues, opts.auditValues] if c and c in data.columns]
@@ -333,7 +314,7 @@ def run_bayesian_estimation(data: jasp.Dataset, opts: BayesianEstimationOptions)
                 "upper": res["upper"],
             }
         ],
-        footnotes=make_footnotes(fns, prefix="best_fn"),
+        footnotes=fns,
     )
 
     if opts.correlationPlot and opts.estimator != "mpu" and res["book_arr"] is not None:

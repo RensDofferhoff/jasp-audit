@@ -2,307 +2,264 @@
 
 Covers every QML control name across `auditClassicalPlanning`, `auditBayesianPlanning`,
 `auditSelection`, `auditClassicalEvaluation`, `auditBayesianEvaluation`,
-`auditClassicalWorkflow`, and `auditBayesianWorkflow` (with QML `{value, types}` unwrapping).
+`auditClassicalWorkflow`, and `auditBayesianWorkflow` via `jasp.OptionsModel`.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AliasChoices, Field
 
 import jasp
 
-from ._common import coerce_percent_or_prop, coerce_prob, coerce_single_var, coerce_var_list, unwrap_qml
 
-
-def _normalize_sampling_dict(raw: Any) -> Any:
-    if not isinstance(raw, dict):
-        return raw
-    d = dict(raw)
-    # Single-variable QML envelopes
-    for k in ("id", "values", "values.audit", "values_audit", "times", "rank", "stratum"):
-        if k in d:
-            d[k] = coerce_single_var(d[k])
-    # Multi-variable QML envelope
-    if "variables" in d:
-        d["variables"] = coerce_var_list(d["variables"])
-    # Confidence & percent fields
-    for k, default in (
-        ("conf_level", 0.95),
-        ("tableAssumptionsConfidence", 0.95),
-    ):
-        if k in d:
-            d[k] = coerce_prob(d[k], default=default)
-    for k, default in (
-        ("materiality_rel_val", 0.01),
-        ("min_precision_rel_val", 0.02),
-        ("expected_rel_val", 0.0),
-        ("expected_pop_rate", 0.0),
-        ("overallMaterialityPercentage", 0.01),
-    ):
-        if k in d:
-            d[k] = coerce_percent_or_prop(d[k], default=default)
-    # Also accept camelCase alias `exportSample` -> `export_sample`
-    if "exportSample" in d and "export_sample" not in d:
-        d["export_sample"] = bool(unwrap_qml(d["exportSample"]))
-    if "indicatorName" in d and "name_indicator" not in d:
-        d["name_indicator"] = str(unwrap_qml(d["indicatorName"]) or "")
-    return d
-
-
-class _BaseAuditSamplingOptions(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
-
-    @model_validator(mode="before")
-    @classmethod
-    def _unwrap_all(cls, data: Any) -> Any:
-        return _normalize_sampling_dict(data)
-
-
-class ClassicalPlanningOptions(_BaseAuditSamplingOptions):
-    workflow: bool = False
-    bayesian: bool = False
-    separateMisstatement: bool = False
-    prior_method: str = "arm"
-    area: str = "less"
+class ClassicalPlanningOptions(jasp.OptionsModel):
+    workflow: jasp.QmlBool = False
+    bayesian: jasp.QmlBool = False
+    separateMisstatement: jasp.QmlBool = False
+    prior_method: jasp.QmlStr = "arm"
+    area: jasp.QmlStr = "less"
 
     # Sampling objectives
-    materiality_test: bool = True
-    materiality_type: str = "materiality_rel"
-    materiality_rel_val: float = 0.01
-    materiality_abs_val: float = 0.0
-    min_precision_test: bool = False
-    min_precision_rel_val: float = 0.02
-    conf_level: float = 0.95
+    materiality_test: jasp.QmlBool = True
+    materiality_type: jasp.QmlStr = "materiality_rel"
+    materiality_rel_val: jasp.QmlProportion = 0.01
+    materiality_abs_val: jasp.QmlFloat = 0.0
+    min_precision_test: jasp.QmlBool = False
+    min_precision_rel_val: jasp.QmlProportion = 0.02
+    conf_level: jasp.QmlCI = 0.95
 
     # Expected errors
-    expected_type: str = "expected_rel"
-    expected_rel_val: float = 0.0
-    expected_abs_val: float = 0.0
+    expected_type: jasp.QmlStr = "expected_rel"
+    expected_rel_val: jasp.QmlProportion = 0.0
+    expected_abs_val: jasp.QmlFloat = 0.0
 
     # Population
-    n_items: int = 0
-    n_units: float = 0.0
+    n_items: jasp.QmlInt = 0
+    n_units: jasp.QmlFloat = 0.0
 
     # Audit Risk Model
-    ir: str = "high"
-    irCustom: float = 1.0
-    cr: str = "high"
-    crCustom: float = 1.0
-    car: str = "high"
-    carCustom: float = 1.0
+    ir: jasp.QmlStr = "high"
+    irCustom: jasp.QmlFloat = 1.0
+    cr: jasp.QmlStr = "high"
+    crCustom: jasp.QmlFloat = 1.0
+    car: jasp.QmlStr = "high"
+    carCustom: jasp.QmlFloat = 1.0
 
     # Display & Report
-    explanatoryText: bool = True
-    display: str = "number"
-    tableBookDist: bool = False
-    tablePrior: bool = False
-    plotBookDist: bool = False
-    plotSampleSizes: bool = False
-    plotErrorDist: bool = False
-    plotPrior: bool = False
-    plotPriorWithPosterior: bool = True
-    plotPriorPredictive: bool = False
+    explanatoryText: jasp.QmlBool = True
+    display: jasp.QmlStr = "number"
+    tableBookDist: jasp.QmlBool = False
+    tablePrior: jasp.QmlBool = False
+    plotBookDist: jasp.QmlBool = False
+    plotSampleSizes: jasp.QmlBool = False
+    plotErrorDist: jasp.QmlBool = False
+    plotPrior: jasp.QmlBool = False
+    plotPriorWithPosterior: jasp.QmlBool = True
+    plotPriorPredictive: jasp.QmlBool = False
 
     # Advanced
-    likelihood: str = "binomial"
-    by: int = 1
-    max: int = 5000
+    likelihood: jasp.QmlStr = "binomial"
+    by: jasp.QmlInt = 1
+    max: jasp.QmlInt = 5000
 
 
 class BayesianPlanningOptions(ClassicalPlanningOptions):
-    bayesian: bool = True
-    prior_method: str = "default"
-    alpha: float = 1.0
-    beta: float = 1.0
-    n_prior: int = 1
-    x_prior: float = 0.0
-    expected_pop_rate: float = 0.0
+    bayesian: jasp.QmlBool = True
+    prior_method: jasp.QmlStr = "default"
+    alpha: jasp.QmlFloat = 1.0
+    beta: jasp.QmlFloat = 1.0
+    n_prior: jasp.QmlInt = 1
+    x_prior: jasp.QmlFloat = 0.0
+    expected_pop_rate: jasp.QmlProportion = 0.0
 
 
-class SelectionOptions(_BaseAuditSamplingOptions):
-    workflow: bool = False
+class SelectionOptions(jasp.OptionsModel):
+    workflow: jasp.QmlBool = False
 
-    id: str = ""
-    values: str = jasp.Var(min_numeric_levels=1)
-    rank: str = jasp.Var(min_numeric_levels=1)
-    variables: list[str] = Field(default_factory=list)
+    id: jasp.QmlVar = ""
+    values: jasp.QmlVar = jasp.Var(min_numeric_levels=1)
+    rank: jasp.QmlVar = jasp.Var(min_numeric_levels=1)
+    variables: jasp.QmlVars = Field(default_factory=list)
 
-    n: int = 0
-    seed: int = 1
-    randomize: bool = False
-    units: str = "items"
-    sampling_method: str = "interval"
-    startMethod: str = "randomStart"
-    start: int = 1
+    n: jasp.QmlInt = 0
+    seed: jasp.QmlInt = 1
+    randomize: jasp.QmlBool = False
+    units: jasp.QmlStr = "items"
+    sampling_method: jasp.QmlStr = "interval"
+    startMethod: jasp.QmlStr = "randomStart"
+    start: jasp.QmlInt = 1
 
-    explanatoryText: bool = True
-    tableDescriptives: bool = False
-    tableSample: bool = False
-    tableSampleSort: bool = False
-    tableSampleSortOrder: str = "descending"
+    explanatoryText: jasp.QmlBool = True
+    tableDescriptives: jasp.QmlBool = False
+    tableSample: jasp.QmlBool = False
+    tableSampleSort: jasp.QmlBool = False
+    tableSampleSortOrder: jasp.QmlStr = "descending"
 
     # NEO Dataset & Column Output controls (NO FileSelector / disk I/O!)
-    name_indicator: str = ""
-    export_sample: bool = False
-    export_dataset_title: str = ""
+    name_indicator: jasp.QmlStr = Field(
+        default="",
+        validation_alias=AliasChoices("name_indicator", "indicatorName", "nameIndicator"),
+    )
+    export_sample: jasp.QmlBool = False
+    export_dataset_title: jasp.QmlStr = ""
 
 
-class ClassicalEvaluationOptions(_BaseAuditSamplingOptions):
-    workflow: bool = False
-    bayesian: bool = False
-    separateMisstatement: bool = False
-    prior_method: str = "arm"
-    by: int = 1
-    max: int = 5000
+class ClassicalEvaluationOptions(jasp.OptionsModel):
+    workflow: jasp.QmlBool = False
+    bayesian: jasp.QmlBool = False
+    separateMisstatement: jasp.QmlBool = False
+    prior_method: jasp.QmlStr = "arm"
+    by: jasp.QmlInt = 1
+    max: jasp.QmlInt = 5000
 
     # Variables
-    id: str = ""
-    values: str = jasp.Var(min_numeric_levels=1)
-    values_audit: str = Field(default="", alias="values.audit")
-    times: str = ""
-    stratum: str = ""
+    id: jasp.QmlVar = ""
+    values: jasp.QmlVar = jasp.Var(min_numeric_levels=1)
+    values_audit: jasp.QmlVar = Field(default="", alias="values.audit")
+    times: jasp.QmlVar = ""
+    stratum: jasp.QmlVar = ""
 
     # Objectives
-    materiality_test: bool = True
-    materiality_type: str = "materiality_rel"
-    materiality_rel_val: float = 0.01
-    materiality_abs_val: float = 0.0
-    min_precision_test: bool = False
-    min_precision_rel_val: float = 0.02
-    conf_level: float = 0.95
+    materiality_test: jasp.QmlBool = True
+    materiality_type: jasp.QmlStr = "materiality_rel"
+    materiality_rel_val: jasp.QmlProportion = 0.01
+    materiality_abs_val: jasp.QmlFloat = 0.0
+    min_precision_test: jasp.QmlBool = False
+    min_precision_rel_val: jasp.QmlProportion = 0.02
+    conf_level: jasp.QmlCI = 0.95
 
     # Data Type & Summary stats
-    dataType: str = "stats"
-    n: int = 0
-    x: float = 0.0
+    dataType: jasp.QmlStr = "stats"
+    n: jasp.QmlInt = 0
+    x: jasp.QmlFloat = 0.0
 
     # Population
-    n_items: int = 0
-    n_units: float = 0.0
+    n_items: jasp.QmlInt = 0
+    n_units: jasp.QmlFloat = 0.0
 
     # ARM
-    ir: str = "high"
-    irCustom: float = 1.0
-    cr: str = "high"
-    crCustom: float = 1.0
-    car: str = "high"
-    carCustom: float = 1.0
+    ir: jasp.QmlStr = "high"
+    irCustom: jasp.QmlFloat = 1.0
+    cr: jasp.QmlStr = "high"
+    crCustom: jasp.QmlFloat = 1.0
+    car: jasp.QmlStr = "high"
+    carCustom: jasp.QmlFloat = 1.0
 
     # Display & Report
-    explanatoryText: bool = True
-    display: str = "number"
-    tableTaints: bool = False
-    tablePriorPosterior: bool = False
-    tableCorrections: bool = False
-    tableAssumptions: bool = False
-    tableAssumptionsConfidence: float = 0.95
-    plotObjectives: bool = False
-    plotEstimates: bool = False
-    plotSequentialAnalysis: bool = False
-    plotPosterior: bool = False
-    plotPosteriorInfo: bool = True
-    plotPosteriorPredictive: bool = False
-    plotScatter: bool = False
-    plotScatterCorrelation: bool = False
-    plotScatterId: bool = False
-    overallMateriality: bool = False
-    overallMaterialityType: str = "overallMaterialityRelative"
-    overallMaterialityPercentage: float = 0.01
-    overallMaterialityAmount: float = 0.0
+    explanatoryText: jasp.QmlBool = True
+    display: jasp.QmlStr = "number"
+    tableTaints: jasp.QmlBool = False
+    tablePriorPosterior: jasp.QmlBool = False
+    tableCorrections: jasp.QmlBool = False
+    tableAssumptions: jasp.QmlBool = False
+    tableAssumptionsConfidence: jasp.QmlCI = 0.95
+    plotObjectives: jasp.QmlBool = False
+    plotEstimates: jasp.QmlBool = False
+    plotSequentialAnalysis: jasp.QmlBool = False
+    plotPosterior: jasp.QmlBool = False
+    plotPosteriorInfo: jasp.QmlBool = True
+    plotPosteriorPredictive: jasp.QmlBool = False
+    plotScatter: jasp.QmlBool = False
+    plotScatterCorrelation: jasp.QmlBool = False
+    plotScatterId: jasp.QmlBool = False
+    overallMateriality: jasp.QmlBool = False
+    overallMaterialityType: jasp.QmlStr = "overallMaterialityRelative"
+    overallMaterialityPercentage: jasp.QmlProportion = 0.01
+    overallMaterialityAmount: jasp.QmlFloat = 0.0
 
     # Method & Critical Items
-    method: str = "binomial"
-    lta: bool = True
-    area: str = "less"
+    method: jasp.QmlStr = "binomial"
+    lta: jasp.QmlBool = True
+    area: jasp.QmlStr = "less"
     critical_items: Any = None
-    critical_negative: bool = True
-    critical_name: str = ""
-    critical_action: str = "inspect"
+    critical_negative: jasp.QmlBool = True
+    critical_name: jasp.QmlStr = ""
+    critical_action: jasp.QmlStr = "inspect"
 
 
 class BayesianEvaluationOptions(ClassicalEvaluationOptions):
-    bayesian: bool = True
-    prior_method: str = "default"
-    alpha: float = 1.0
-    beta: float = 1.0
-    n_prior: int = 1
-    x_prior: float = 0.0
-    expected_type: str = "expected_rel"
-    expected_rel_val: float = 0.0
-    expected_abs_val: float = 0.0
-    expected_pop_rate: float = 0.0
+    bayesian: jasp.QmlBool = True
+    prior_method: jasp.QmlStr = "default"
+    alpha: jasp.QmlFloat = 1.0
+    beta: jasp.QmlFloat = 1.0
+    n_prior: jasp.QmlInt = 1
+    x_prior: jasp.QmlFloat = 0.0
+    expected_type: jasp.QmlStr = "expected_rel"
+    expected_rel_val: jasp.QmlProportion = 0.0
+    expected_abs_val: jasp.QmlFloat = 0.0
+    expected_pop_rate: jasp.QmlProportion = 0.0
 
     # Algorithm / MCMC
-    pooling: bool = False
-    hurdle: bool = False
-    warmup: int = 1000
-    iter: int = 2000
-    chains: int = 4
-    mcmc_seed: int = Field(default=1, alias="mcmc.seed")
+    pooling: jasp.QmlBool = False
+    hurdle: jasp.QmlBool = False
+    warmup: jasp.QmlInt = 1000
+    iter: jasp.QmlInt = 2000
+    chains: jasp.QmlInt = 4
+    mcmc_seed: jasp.QmlInt = Field(default=1, alias="mcmc.seed")
 
 
 class ClassicalWorkflowOptions(ClassicalEvaluationOptions):
-    workflow: bool = True
-    bayesian: bool = False
-    dataType: str = "data"
-    prior_method: str = "arm"
+    workflow: jasp.QmlBool = True
+    bayesian: jasp.QmlBool = False
+    dataType: jasp.QmlStr = "data"
+    prior_method: jasp.QmlStr = "arm"
 
     # Planning extras
-    likelihood: str = "binomial"
-    expected_type: str = "expected_rel"
-    expected_rel_val: float = 0.0
-    expected_abs_val: float = 0.0
-    tableBookDist: bool = False
-    tablePrior: bool = False
-    plotBookDist: bool = False
-    plotSampleSizes: bool = False
-    plotErrorDist: bool = False
-    plotPrior: bool = False
-    plotPriorWithPosterior: bool = True
-    plotPriorPredictive: bool = False
+    likelihood: jasp.QmlStr = "binomial"
+    expected_type: jasp.QmlStr = "expected_rel"
+    expected_rel_val: jasp.QmlProportion = 0.0
+    expected_abs_val: jasp.QmlFloat = 0.0
+    tableBookDist: jasp.QmlBool = False
+    tablePrior: jasp.QmlBool = False
+    plotBookDist: jasp.QmlBool = False
+    plotSampleSizes: jasp.QmlBool = False
+    plotErrorDist: jasp.QmlBool = False
+    plotPrior: jasp.QmlBool = False
+    plotPriorWithPosterior: jasp.QmlBool = True
+    plotPriorPredictive: jasp.QmlBool = False
 
     # Workflow stage toggles
-    samplingChecked: bool = False
-    executionChecked: bool = False
-    pasteVariables: bool = False
-    evaluationChecked: bool = False
+    samplingChecked: jasp.QmlBool = False
+    executionChecked: jasp.QmlBool = False
+    pasteVariables: jasp.QmlBool = False
+    evaluationChecked: jasp.QmlBool = False
 
     # Selection stage
-    add_sel_vars: bool = False
-    rank: str = jasp.Var(min_numeric_levels=1)
-    variables: list[str] = Field(default_factory=list)
-    seed: int = 1
-    randomize: bool = False
-    units: str = "items"
-    sampling_method: str = "interval"
-    startMethod: str = "randomStart"
-    start: int = 1
-    tableDescriptives: bool = False
-    tableSample: bool = False
-    tableSampleSort: bool = False
-    tableSampleSortOrder: str = "descending"
+    add_sel_vars: jasp.QmlBool = False
+    rank: jasp.QmlVar = jasp.Var(min_numeric_levels=1)
+    variables: jasp.QmlVars = Field(default_factory=list)
+    seed: jasp.QmlInt = 1
+    randomize: jasp.QmlBool = False
+    units: jasp.QmlStr = "items"
+    sampling_method: jasp.QmlStr = "interval"
+    startMethod: jasp.QmlStr = "randomStart"
+    start: jasp.QmlInt = 1
+    tableDescriptives: jasp.QmlBool = False
+    tableSample: jasp.QmlBool = False
+    tableSampleSort: jasp.QmlBool = False
+    tableSampleSortOrder: jasp.QmlStr = "descending"
 
     # Execution stage
-    annotation: str = "binary"
-    indicator_col: str = "selected"
-    variable_col: str = "auditResult"
-    critical_name: str = "critical"
+    annotation: jasp.QmlStr = "binary"
+    indicator_col: jasp.QmlStr = "selected"
+    variable_col: jasp.QmlStr = "auditResult"
+    critical_name: jasp.QmlStr = "critical"
     performAudit: Any = None
 
 
 class BayesianWorkflowOptions(ClassicalWorkflowOptions):
-    bayesian: bool = True
-    prior_method: str = "default"
-    alpha: float = 1.0
-    beta: float = 1.0
-    n_prior: int = 1
-    x_prior: float = 0.0
-    expected_pop_rate: float = 0.0
-    pooling: bool = False
-    hurdle: bool = False
-    warmup: int = 1000
-    iter: int = 2000
-    chains: int = 4
-    mcmc_seed: int = Field(default=1, alias="mcmc.seed")
+    bayesian: jasp.QmlBool = True
+    prior_method: jasp.QmlStr = "default"
+    alpha: jasp.QmlFloat = 1.0
+    beta: jasp.QmlFloat = 1.0
+    n_prior: jasp.QmlInt = 1
+    x_prior: jasp.QmlFloat = 0.0
+    expected_pop_rate: jasp.QmlProportion = 0.0
+    pooling: jasp.QmlBool = False
+    hurdle: jasp.QmlBool = False
+    warmup: jasp.QmlInt = 1000
+    iter: jasp.QmlInt = 2000
+    chains: jasp.QmlInt = 4
+    mcmc_seed: jasp.QmlInt = Field(default=1, alias="mcmc.seed")

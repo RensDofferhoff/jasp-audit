@@ -11,11 +11,10 @@ import math
 from typing import Any
 
 import polars as pl
-from pydantic import BaseModel, ConfigDict, model_validator
 
 import jasp
 
-from ._common import audit_section, coerce_prob, coerce_single_var, display_col_name, format_pval_text, make_footnotes
+from ._common import audit_section, display_col_name, format_pval_text
 from ._jfa_engine import FAIRNESS_METRIC_META, fairness_selection, model_fairness
 from ._plots import (
     plot_bf_robustness_concentration,
@@ -26,59 +25,44 @@ from ._plots import (
 )
 
 
-class FairnessOptions(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+class FairnessOptions(jasp.OptionsModel):
+    workflow: jasp.QmlBool = False
+    target: jasp.QmlVar = jasp.Var(min_levels=2)
+    predictions: jasp.QmlVar = jasp.Var(min_levels=2)
+    protected: jasp.QmlVar = jasp.Var(min_levels=2)
+    conf_level: jasp.QmlCI = 0.95
+    metric: jasp.QmlStr = "prp"
+    privileged: jasp.QmlStr = ""
+    positive: jasp.QmlStr = ""
+    alternative: jasp.QmlStr = "two.sided"
+    bayesFactorType: jasp.QmlStr = "BF10"
+    explanatoryText: jasp.QmlBool = True
 
-    workflow: bool = False
-    target: str = jasp.Var(min_levels=2)
-    predictions: str = jasp.Var(min_levels=2)
-    protected: str = jasp.Var(min_levels=2)
-    conf_level: float = 0.95
-    metric: str = "prp"
-    privileged: str = ""
-    positive: str = ""
-    alternative: str = "two.sided"
-    bayesFactorType: str = "BF10"
-    explanatoryText: bool = True
+    comparisonsTable: jasp.QmlBool = True
+    performanceTable: jasp.QmlBool = False
+    confusionTable: jasp.QmlBool = False
+    confusionTableProportions: jasp.QmlBool = False
+    confusionTableTransposed: jasp.QmlBool = False
 
-    comparisonsTable: bool = True
-    performanceTable: bool = False
-    confusionTable: bool = False
-    confusionTableProportions: bool = False
-    confusionTableTransposed: bool = False
+    parityPlot: jasp.QmlBool = False
+    posteriorPlot: jasp.QmlBool = False
+    robustnessPlot: jasp.QmlBool = False
+    sequentialPlot: jasp.QmlBool = False
 
-    parityPlot: bool = False
-    posteriorPlot: bool = False
-    robustnessPlot: bool = False
-    sequentialPlot: bool = False
-
-    concentration: float = 1.0
-    seed: int = 1
-
-    @model_validator(mode="before")
-    @classmethod
-    def _unwrap(cls, raw: Any) -> Any:
-        if not isinstance(raw, dict):
-            return raw
-        d = dict(raw)
-        for k in ("target", "predictions", "protected", "privileged", "positive", "metric"):
-            if k in d:
-                d[k] = coerce_single_var(d[k])
-        if "conf_level" in d:
-            d["conf_level"] = coerce_prob(d["conf_level"], default=0.95)
-        return d
+    concentration: jasp.QmlFloat = 1.0
+    seed: jasp.QmlInt = 1
 
 
 class FairnessWorkflowOptions(FairnessOptions):
-    workflow: bool = True
-    firstquestion: str = "firstquestion_no"
-    secondquestion: str = "secondquestion_both"
-    thirdquestion: str = "thirdquestion_both"
-    fourthquestion_caseA: str = "fourthquestion_caseA_FP"
-    fourthquestion_caseB: str = "fourthquestion_caseB_FP"
-    fourthquestion_caseC: str = "fourthquestion_caseC_FP"
-    workflowPlot: bool = False
-    evaluationChecked: bool = False
+    workflow: jasp.QmlBool = True
+    firstquestion: jasp.QmlStr = "firstquestion_no"
+    secondquestion: jasp.QmlStr = "secondquestion_both"
+    thirdquestion: jasp.QmlStr = "thirdquestion_both"
+    fourthquestion_caseA: jasp.QmlStr = "fourthquestion_caseA_FP"
+    fourthquestion_caseB: jasp.QmlStr = "fourthquestion_caseB_FP"
+    fourthquestion_caseC: jasp.QmlStr = "fourthquestion_caseC_FP"
+    workflowPlot: jasp.QmlBool = False
+    evaluationChecked: jasp.QmlBool = False
 
 
 _WORKFLOW_EXPLANATIONS: dict[str, str] = {
@@ -260,7 +244,7 @@ def _render_fairness_evaluation(
             f"Omnibus Test - {meta['main_title']}",
             columns=omni_cols,
             rows=omni_rows,
-            footnotes=make_footnotes(omni_fns, prefix=f"{section_id}_omni_fn"),
+            footnotes=omni_fns,
         )
 
         # Table 2: Comparisons to Privileged (P) Group
@@ -297,7 +281,7 @@ def _render_fairness_evaluation(
                     }
                     for r in (sub_res["comparisons"] if sub_res is not None else [])
                 ]
-                sec.table(tid, ttitle, columns=c_cols, rows=rows_c, footnotes=make_footnotes(fns_c, prefix=f"{tid}_fn"))
+                sec.table(tid, ttitle, columns=c_cols, rows=rows_c, footnotes=fns_c)
 
             if is_eo:
                 _emit_comp_table(
@@ -398,7 +382,7 @@ def _render_fairness_evaluation(
                 cm_fns.append(f"True positive rate = {meta['formula'][0]}; False positive rate = {meta['formula'][1]}.")
             else:
                 cm_fns.append(f"{meta['title']} = {meta['formula']}.")
-            sec.table(f"{section_id}_confusion", "Confusion Matrix", columns=cm_cols, rows=cm_rows, footnotes=make_footnotes(cm_fns, prefix=f"{section_id}_cm_fn"))
+            sec.table(f"{section_id}_confusion", "Confusion Matrix", columns=cm_cols, rows=cm_rows, footnotes=cm_fns)
 
         # Plots
         if res is not None:

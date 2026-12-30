@@ -20,7 +20,6 @@ from ._common import (
     display_col_name,
     exact_decimal_diffs,
     exact_decimal_sum,
-    make_footnotes,
 )
 from ._jfa_engine import (
     audit_prior,
@@ -493,7 +492,7 @@ def render_evaluation_stage(
                         jasp.TableColumn(key="x", label="Misstatements", type="int"),
                     ],
                     rows=[],
-                    footnotes=make_footnotes(["Specify sample size n > 0 to evaluate summary statistics."], prefix="eval_empty"),
+                    footnotes=["Specify sample size n > 0 to evaluate summary statistics."],
                 )
                 return None
             if opts.materiality_test and opts.materiality_type == "materiality_abs":
@@ -556,10 +555,7 @@ def render_evaluation_stage(
                         jasp.TableColumn(key="x", label="Misstatements", type="int"),
                     ],
                     rows=[],
-                    footnotes=make_footnotes(
-                        ["Specify Item ID and Audit values variables to evaluate the sample."],
-                        prefix="eval_empty_data",
-                    ),
+                    footnotes=["Specify Item ID and Audit values variables to evaluate the sample."],
                 )
                 return None
 
@@ -711,7 +707,7 @@ def render_evaluation_stage(
         m_note = f"Results computed using the {ev['method']} method."
         if opts.separateMisstatement:
             m_note = "Results computed using partial projection (beta distribution assuming homogeneous population taints)."
-        sec.table("evaluation_summary", "Evaluation Summary", columns=cols, rows=[row], footnotes=make_footnotes([m_note], prefix="eval_fn"))
+        sec.table("evaluation_summary", "Evaluation Summary", columns=cols, rows=[row], footnotes=[m_note])
 
         # Table 2: Stratum Evaluation Summary (if stratified)
         if ev.get("strata"):
@@ -745,7 +741,7 @@ def render_evaluation_stage(
                 "Stratum Evaluation Summary",
                 columns=s_cols,
                 rows=s_rows,
-                footnotes=make_footnotes([pool_msg], prefix="strata_fn"),
+                footnotes=[pool_msg],
             )
 
         # Table 3: Misstated Items
@@ -798,7 +794,7 @@ def render_evaluation_stage(
                 "Misstated Items",
                 columns=t_cols,
                 rows=out_m_rows,
-                footnotes=make_footnotes(t_fns, prefix="taints_fn"),
+                footnotes=t_fns,
             )
 
         # Table 4: Assumption Checks (Partial Projection book vs taint correlation via `jaspbayes_rs.pearson_bf`)
@@ -850,7 +846,7 @@ def render_evaluation_stage(
                 "Assumption Checks",
                 columns=a_cols,
                 rows=a_rows,
-                footnotes=make_footnotes(["Tests H\u2080: \u03c1 \u2265 0 against H\u208b: \u03c1 < 0."], prefix="assump_fn"),
+                footnotes=["Tests H\u2080: \u03c1 \u2265 0 against H\u208b: \u03c1 < 0."],
             )
 
         # Table 5: Bayesian Prior and Posterior Descriptive Statistics
@@ -1037,7 +1033,7 @@ def render_evaluation_stage(
                         jasp.TableColumn(key="correction", label="Correction", type="number", format_spec=mon_fmt),
                     ],
                     rows=[{"name": cname, "correction": corr_val}],
-                    footnotes=make_footnotes([cfn], prefix="corr_fn"),
+                    footnotes=[cfn],
                 )
 
     return ev

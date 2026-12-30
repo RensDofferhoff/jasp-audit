@@ -15,7 +15,7 @@ import polars as pl
 
 import jasp
 
-from ._common import audit_section, currency_format_spec, display_col_name, exact_decimal_sum, make_footnotes
+from ._common import audit_section, currency_format_spec, display_col_name, exact_decimal_sum
 from ._jfa_engine import selection
 from .sampling_options import SelectionOptions
 
@@ -108,10 +108,9 @@ def render_selection_stage(
                     jasp.TableColumn(key="percentage", label="% of population size", type="number"),
                 ],
                 rows=[],
-                footnotes=make_footnotes(
-                    ["Specify an Item ID variable (and Book values for monetary unit sampling) and a positive sample size."],
-                    prefix=f"{section_id}_empty_fn",
-                ),
+                footnotes=[
+                    "Specify an Item ID variable (and Book values for monetary unit sampling) and a positive sample size."
+                ],
             )
             return None
 
@@ -190,7 +189,7 @@ def render_selection_stage(
             "Selection Summary",
             columns=sum_cols,
             rows=[sum_row],
-            footnotes=make_footnotes([fn_msg], prefix=f"{section_id}_sum_fn"),
+            footnotes=[fn_msg],
         )
 
         # Table 2: Information about Monetary Interval Selection (Top/Bottom stratum)
@@ -209,10 +208,9 @@ def render_selection_stage(
                     jasp.TableColumn(key="percentage", label="% of total value", type="number"),
                 ],
                 rows=sel["stratum_info"],
-                footnotes=make_footnotes(
-                    [f"The top stratum consists of all items with a book value larger than {factor_lbl} interval."],
-                    prefix=f"{section_id}_int_fn",
-                ),
+                footnotes=[
+                    f"The top stratum consists of all items with a book value larger than {factor_lbl} interval."
+                ],
             )
 
         sel_df: pl.DataFrame = sel["selected_df"]
