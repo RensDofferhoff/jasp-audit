@@ -2150,7 +2150,8 @@ def _extract_digit_from_exact_decimal_str(raw: str, check: str) -> int:
         return -1
     if s[0] in ("+", "-"):
         s = s[1:]
-    # Strip decimal point and isolate base-10 digits (Decimal `format(d, "f")` never uses exponent notation)
+    # Strip any exponent suffix (e.g. '1.23e-5' -> '1.23') before isolating base-10 significand digits
+    s = s.split("e", 1)[0].split("E", 1)[0]
     digits_only = "".join(ch for ch in s if ch.isdigit())
     sig = digits_only.lstrip("0")
     if not sig:
@@ -2204,11 +2205,15 @@ def extract_digits(
             if 10 <= d <= 99:
                 digits[i] = d
         elif check == "last":
-            # Format without trailing decimal zeros and take last non-zero digit
-            s = f"{av:.10f}".rstrip("0").rstrip(".")
-            s_digits = "".join(ch for ch in s if ch.isdigit())
-            if s_digits:
-                last_d = int(s_digits[-1])
+            # Match R `jfa:::.extract_digits(..., check = "last", include.zero = FALSE)`:
+            # strip all trailing zeros (both fractional and integer) from the 15-significant-digit
+            # decimal significand and take the last non-zero digit (1..9). Formatting via `.14e`
+            # avoids both IEEE-754 representation noise (e.g. `0.1 + 0.2`) and scientific-notation
+            # exponent leakage (e.g. `1e5` -> `1`, `1.23e-7` -> `3`).
+            mantissa = f"{av:.14e}".split("e", 1)[0]
+            sig = mantissa.replace(".", "").rstrip("0")
+            if sig:
+                last_d = int(sig[-1])
                 if 1 <= last_d <= 9:
                     digits[i] = last_d
         else:

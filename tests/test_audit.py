@@ -43,7 +43,7 @@ from jasp_audit import (
     run_number_bunching,
     run_selection,
 )
-from jasp_audit._jfa_engine import audit_prior, digit_test, fairness_selection
+from jasp_audit._jfa_engine import audit_prior, digit_test, extract_digits, fairness_selection
 
 
 # ---------------------------------------------------------------------------
@@ -1130,3 +1130,85 @@ def test_edge_cases_graceful_diagnostics():
     df_dup = pl.DataFrame({"ID": ["A", "A", "B", "C"], "V": [10.0, 20.0, 30.0, 40.0]})
     r_dup = jasp_run(run_selection, df_dup, {"id": "ID", "values": "V", "n": 2})
     assert any(d.level == "error" for d in r_dup.document.diagnostics)
+
+
+def test_regression_extract_digits_last_r_jfa_parity():
+    """Regression: `check='last'` must strip integer trailing zeros (e.g. 7450 -> 5, 1140 -> 4)
+    matching R `jfa::digit_test` instead of leaving `'0'` and dropping observations.
+    """
+    vals = np.array(
+        [
+            7450.0,          # trailing integer zero -> 5
+            1140.0,          # trailing integer zero -> 4
+            100.0,           # multiple trailing integer zeros -> 1
+            10.0,            # -> 1
+            1.0,             # single-digit integer -> 1
+            3496.0,          # integer without trailing zero -> 6
+            12.30,           # trailing decimal zero -> 3
+            12.34,           # decimal without trailing zero -> 4
+            8120.5,          # decimal -> 5
+            0.1 + 0.2,       # IEEE-754 0.30000000000000004 -> 3
+            1.00000000002,   # >10 decimal places -> 2
+            -7450.0,         # negative integer with trailing zero -> 5
+            -12.30,          # negative decimal -> 3
+            0.0,             # zero -> excluded (-1)
+            -0.0,            # negative zero -> excluded (-1)
+            float("nan"),    # non-finite -> excluded (-1)
+            float("inf"),    # non-finite -> excluded (-1)
+            float("-inf"),   # non-finite -> excluded (-1)
+            1e5,             # scientific notation -> 1
+            2.5e5,           # scientific notation -> 5
+            5e-4,            # small scientific notation -> 5
+            1.23e-7,         # scientific notation -> 3
+            1.23e10,         # large scientific notation -> 3
+            3.44e57,         # extreme scale -> 4
+        ],
+        dtype=np.float64,
+    )
+    expected = [5, 4, 1, 1, 1, 6, 3, 4, 5, 3, 2, 5, 3, -1, -1, -1, -1, -1, 1, 5, 5, 3, 3, 4]
+    digits, valid = extract_digits(vals, check="last")
+    assert digits.tolist() == expected
+    assert valid.tolist() == [d > 0 for d in expected]
+
+    # Exact-string path should also handle trailing zeros and scientific-notation strings safely
+    exact_d, exact_v = extract_digits(
+        np.array([7450.0, -1140.0, 1.23e-7, 0.0]),
+        check="last",
+        exact_strings=["7450.00", "-1140", "1.23e-7", "0.00"],
+    )
+    assert exact_d.tolist() == [5, 4, 3, -1]
+    assert exact_v.tolist() == [True, True, True, False]
+
+    # End-to-end Benford/Uniform last-digit test retains 7450.0 (digit 5) and 1140.0 (digit 4)
+    sample_vals = [
+        165.8, 877.86, 7450.0, 3551.52, 1230.62, 334.9, 2535.69, 1286.36, 787.34, 409.03,
+        935.29, 245.77, 340.24, 271.33, 201.12, 1423.43, 251.75, 3506.2, 169.84, 259.46,
+        776.97, 8120.5, 293.03, 854.56, 1400.41, 3217.25, 1136.75, 145.17, 932.04, 279.16,
+        3550.59, 3265.4, 1140.0, 3241.86, 803.59, 197.14, 904.9, 158.39, 2269.14, 3118.77,
+        376.6, 894.58, 189.25, 573.24, 593.05, 532.19, 2937.52, 3320.72, 919.99, 3763.81,
+        184.46, 713.9, 537.02, 467.18, 254.87, 3496.0, 1486.66, 154.75, 3341.89, 237.65,
+    ]
+    r = jasp_run(
+        run_benfords_law,
+        pl.DataFrame({"Book Value": sample_vals}),
+        {
+            "values": "Book Value",
+            "distribution": "uniform",
+            "digits": "last",
+            "bayesFactorType": "BF01",
+            "concentration": 2.0,
+            "summaryTable": True,
+            "matchTable": True,
+            "match": 5,
+        },
+    )
+    omni = r.table("omnibus_test").rows[0]
+    assert omni["N"] == 60
+    assert math.isclose(omni["value"], 12.9, rel_tol=1e-9)
+    assert math.isclose(omni["mad"], 0.04691358024691358, rel_tol=1e-9)
+    assert math.isclose(omni["bf"], 1.79837995880629, rel_tol=1e-6)
+    freq_counts = [row["count"] for row in r.table("frequency_table").rows]
+    assert freq_counts == [2, 7, 4, 9, 9, 10, 5, 3, 11]
+    matched = r.table("matched_rows").rows
+    assert len(matched) == 9
+    assert any(row["row"] == 3 and row["value"] == 7450.0 for row in matched)
