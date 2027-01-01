@@ -287,15 +287,17 @@ def _step_eval_data(
             weights_list.append(strata_N_units.get(lv, 0.0))
 
         w_arr = np.array(weights_list, dtype=np.float64) if (data_type == "pdata" and sum(weights_list) > 0) else None
+        eff_method = "stringer.lta" if (method == "stringer.binomial" and lta) else method
         ev = evaluation_stratified(
             strata_levels=present_levels,
             strata_data=strata_data,
             strata_weights=w_arr,
-            method=method,
+            method=eff_method,
             conf_level=conf_level,
             materiality=mat_val,
             alternative=alternative,
             prior=pr,
+            lta=lta,
             pooling=pooling and bayesian,
             mcmc_iter=mcmc_iter,
             mcmc_seed=mcmc_seed,

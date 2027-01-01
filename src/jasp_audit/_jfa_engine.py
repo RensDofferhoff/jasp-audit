@@ -1651,6 +1651,43 @@ def evaluation_separate_misstatement(
     }
 
 
+def _emulate_stratum_freq_draws(
+    rng: np.random.Generator,
+    method: str,
+    n_s: int,
+    t_s: float,
+    N_s: float,
+    alpha: float,
+    beta: float,
+    n_draws: int,
+) -> np.ndarray:
+    """Draw emulated classical confidence-distribution samples for one stratum (matching `jfa:::.mcmc_emulate`)."""
+    a = alpha + t_s
+    if method == "poisson":
+        if a <= 0.0:
+            return np.zeros(n_draws, dtype=np.float64)
+        rate = max(1e-12, beta + float(n_s))
+        return rng.gamma(shape=a, scale=1.0 / rate, size=n_draws)
+    if method == "binomial":
+        b = beta + float(n_s) - t_s
+        if a <= 0.0:
+            return np.zeros(n_draws, dtype=np.float64)
+        if b <= 0.0:
+            return np.ones(n_draws, dtype=np.float64)
+        return rng.beta(a, b, size=n_draws)
+    if method == "hypergeometric":
+        N_int = max(1, int(math.ceil(N_s)))
+        N_rem = max(0, N_int - int(n_s))
+        if N_rem == 0 or a <= 0.0:
+            return np.zeros(n_draws, dtype=np.float64)
+        b = beta + float(n_s) - t_s
+        if b <= 0.0:
+            return np.full(n_draws, float(N_rem) / float(N_int), dtype=np.float64)
+        p_s = rng.beta(a, b, size=n_draws)
+        return rng.binomial(N_rem, p_s).astype(np.float64) / float(N_int)
+    raise ValueError(f"Unsupported classical poststratification method: {method!r}")
+
+
 def evaluation_stratified(
     *,
     strata_levels: list[str],
@@ -1661,6 +1698,7 @@ def evaluation_stratified(
     materiality: float | None,
     alternative: str,
     prior: dict[str, Any] | None,
+    lta: bool = True,
     pooling: bool = False,
     mcmc_iter: int = 2000,
     mcmc_seed: int = 1,
@@ -1669,13 +1707,16 @@ def evaluation_stratified(
     S = len(strata_levels)
     if S == 0:
         raise ValueError("No strata found in dataset.")
+    is_bayes = prior is not None
     if strata_weights is None or np.sum(strata_weights) <= 0:
         weights = np.full(S, 1.0 / S, dtype=np.float64)
     else:
         weights = np.asarray(strata_weights, dtype=np.float64)
+        if not is_bayes and method == "hypergeometric":
+            # Match `jfa::evaluation()`: `N.units <- ceiling(N.units)` for hypergeometric
+            weights = np.ceil(weights)
         weights = weights / np.sum(weights)
 
-    is_bayes = prior is not None
     rng = np.random.default_rng(int(mcmc_seed) & 0x7FFFFFFF)
     n_draws = max(20_000, int(mcmc_iter) * 10)
 
@@ -1732,6 +1773,7 @@ def evaluation_stratified(
                 N_units=sd.get("N_units"),
                 N_items=sd.get("N_items"),
                 prior=prior,
+                lta=lta,
                 book_values=sd.get("book_values"),
                 audit_values=sd.get("audit_values"),
                 times=sd.get("times"),
@@ -1842,16 +1884,92 @@ def evaluation_stratified(
             "pooling": pooling,
         }
 
-    # Classical poststratification (weighted average MLE + weighted variance / conservative bound)
-    mles = np.array([r["mle"] for r in strata_rows], dtype=np.float64)
-    ubs = np.array([r["ub"] for r in strata_rows], dtype=np.float64)
-    lbs = np.array([r["lb"] for r in strata_rows], dtype=np.float64)
-    pop_mle = float(np.sum(weights * mles))
-    # Combine stratum precision in quadrature (independent strata)
-    precs = np.array([r["precision"] for r in strata_rows], dtype=np.float64)
-    pop_prec = float(math.sqrt(np.sum((weights * precs) ** 2)))
-    pop_ub = min(1.0, pop_mle + pop_prec) if alternative != "greater" else 1.0
-    pop_lb = max(0.0, pop_mle - pop_prec) if alternative != "less" else 0.0
+    # Classical stratified evaluation matching `jfa::evaluation()`
+    tot_N_items = sum(int(strata_data[lv].get("N_items") or 0) for lv in strata_levels)
+    if method in ("poisson", "binomial", "hypergeometric"):
+        mles = np.array([r["mle"] for r in strata_rows], dtype=np.float64)
+        pop_mle = float(np.sum(weights * mles))
+        if S == 1:
+            pop_lb = float(strata_rows[0]["lb"])
+            pop_ub = float(strata_rows[0]["ub"])
+            pop_prec = float(strata_rows[0]["precision"])
+        else:
+            # Poststratification MC emulation matching `jfa:::.mcmc_emulate` + `jfa:::.poststratification`
+            # Upper bound uses alpha = 1, beta = 0; lower bound uses alpha = 0, beta = 1.
+            n_post_draws = max(100_000, n_draws)
+            pop_upper = np.zeros(n_post_draws, dtype=np.float64) if alternative in ("less", "two.sided") else None
+            pop_lower = np.zeros(n_post_draws, dtype=np.float64) if alternative in ("greater", "two.sided") else None
+            for i, lv in enumerate(strata_levels):
+                jasp.check_cancelled()
+                sd = strata_data[lv]
+                n_s = int(sd["n"])
+                t_s = float(sd["t"])
+                N_s = float(sd.get("N_units") or 0.0)
+                if pop_upper is not None:
+                    pop_upper += weights[i] * _emulate_stratum_freq_draws(
+                        rng, method, n_s, t_s, N_s, alpha=1.0, beta=0.0, n_draws=n_post_draws
+                    )
+                if pop_lower is not None:
+                    pop_lower += weights[i] * _emulate_stratum_freq_draws(
+                        rng, method, n_s, t_s, N_s, alpha=0.0, beta=1.0, n_draws=n_post_draws
+                    )
+            if alternative == "less":
+                assert pop_upper is not None
+                pop_lb = 0.0
+                pop_ub = float(np.quantile(pop_upper, conf_level))
+                pop_prec = pop_ub - pop_mle
+            elif alternative == "greater":
+                assert pop_lower is not None
+                pop_lb = float(np.quantile(pop_lower, 1.0 - conf_level))
+                pop_ub = 1.0
+                pop_prec = pop_mle - pop_lb
+            else:
+                assert pop_upper is not None and pop_lower is not None
+                tail = (1.0 - conf_level) / 2.0
+                pop_lb = float(np.quantile(pop_lower, tail))
+                pop_ub = float(np.quantile(pop_upper, 1.0 - tail))
+                pop_prec = pop_ub - pop_mle
+        in_mon = False
+    else:
+        # Non-parametric / Stringer / classical estimator methods: match `jfa::evaluation()`
+        # ("population results are displayed for aggregated sample").
+        all_book = (
+            np.concatenate([strata_data[lv]["book_values"] for lv in strata_levels])
+            if all(strata_data[lv].get("book_values") is not None for lv in strata_levels)
+            else None
+        )
+        all_audit = (
+            np.concatenate([strata_data[lv]["audit_values"] for lv in strata_levels])
+            if all(strata_data[lv].get("audit_values") is not None for lv in strata_levels)
+            else None
+        )
+        all_times = (
+            np.concatenate([strata_data[lv]["times"] for lv in strata_levels])
+            if all(strata_data[lv].get("times") is not None for lv in strata_levels)
+            else None
+        )
+        agg = evaluation(
+            n=tot_n,
+            x=tot_x,
+            t=tot_t,
+            method=method,
+            conf_level=conf_level,
+            materiality=materiality,
+            alternative=alternative,
+            N_units=tot_N_units if tot_N_units > 0 else None,
+            N_items=tot_N_items if tot_N_items > 0 else None,
+            prior=None,
+            lta=lta,
+            book_values=all_book,
+            audit_values=all_audit,
+            times=all_times,
+        )
+        pop_mle = float(agg["mle"])
+        pop_lb = float(agg["lb"])
+        pop_ub = float(agg["ub"])
+        pop_prec = float(agg["precision"])
+        in_mon = bool(agg["in_monetary"])
+
     return {
         "method": method,
         "bayesian": False,
@@ -1867,8 +1985,8 @@ def evaluation_stratified(
         "materiality": materiality,
         "alternative": alternative,
         "N_units": tot_N_units,
-        "N_items": sum(int(strata_data[lv].get("N_items") or 0) for lv in strata_levels),
-        "in_monetary": False,
+        "N_items": tot_N_items,
+        "in_monetary": in_mon,
         "prior": None,
         "posterior": None,
         "strata": strata_rows,
@@ -2366,6 +2484,60 @@ def _avg_freq_and_entropy(arr: np.ndarray) -> tuple[float, float]:
     return af, ent
 
 
+def _extract_repeated_digits(x: np.ndarray, shuffle: str) -> tuple[np.ndarray, np.ndarray]:
+    """Extract integer and decimal digit parts matching `jfa::repeated_test` / `jfa:::.extract_digits(..., include.zero = TRUE)`."""
+    integers = np.trunc(x)
+    if shuffle == "last":
+        # Match R `jfa:::.extract_digits(x, check = "last", include.zero = TRUE)`:
+        # `x <- formatC(x, digits = 2, format = "f"); as.numeric(substring(x, nchar(x), nchar(x)))`
+        decimals = np.fromiter((int(f"{v:.2f}"[-1]) for v in x.tolist()), dtype=np.float64, count=len(x))
+        return integers, decimals
+
+    # Match R `jfa:::.extract_digits(x, check = "lasttwo" | "after", include.zero = TRUE)`:
+    # `stringedX <- format(abs(x) %% 1, drop0trailing = FALSE)`
+    abs_x = np.abs(x)
+    frac = abs_x - np.floor(abs_x)
+    max_dec = 0
+    for f in frac.tolist():
+        if f < 1e-12:
+            continue
+        # R's `format()` uses `options(digits = 7)` significant digits by default
+        s_g = f"{f:.7g}"
+        if "e" in s_g or "E" in s_g:
+            mant, exp_s = s_g.lower().split("e")
+            exp = int(exp_s)
+            if exp < 0:
+                mant_dec = len(mant.split(".")[1]) if "." in mant else 0
+                d_i = mant_dec - exp
+                if d_i <= 10:
+                    max_dec = max(max_dec, d_i)
+        elif "." in s_g:
+            max_dec = max(max_dec, len(s_g.split(".")[1]))
+
+    if max_dec == 0:
+        return integers, np.zeros(len(x), dtype=np.float64)
+
+    fmt_str = f"{{:.{max_dec}f}}"
+    if shuffle == "lasttwo":
+        # `as.numeric(substring(stringedX, nchar(stringedX) - 1, nchar(stringedX)))`
+        decimals = np.fromiter(
+            (float(fmt_str.format(f)[-2:]) for f in frac.tolist()),
+            dtype=np.float64,
+            count=len(x),
+        )
+    else:  # "all" -> check = "after"
+        # `ifelse(nchar(stringedX) == 1, as.numeric(stringedX), as.numeric(substring(stringedX, 3, nchar(stringedX))))`
+        decimals = np.fromiter(
+            (
+                float(s[2:]) if len(s) > 2 and s[1] == "." else float(s)
+                for s in (fmt_str.format(f) for f in frac.tolist())
+            ),
+            dtype=np.float64,
+            count=len(x),
+        )
+    return integers, decimals
+
+
 def repeated_test(
     values: np.ndarray,
     *,
@@ -2375,12 +2547,14 @@ def repeated_test(
 ) -> dict[str, Any]:
     """Simonsohn (2019) repeated-values / number-bunching permutation test matching `jfa::repeated_test`."""
     x = np.asarray(values, dtype=np.float64)
+    # Match R `jfa::repeated_test()`: drop NA/Inf and exact zeros
+    x = x[np.isfinite(x) & (x != 0.0)]
     n = len(x)
     if n < 2:
         raise ValueError("At least 2 observations are required.")
 
     # Split integer and decimal portions cleanly
-    int_part = np.trunc(x)
+    int_part, dec_digits = _extract_repeated_digits(x, shuffle)
     dec_part = np.round(x - int_part, 10)
     # Count values with non-zero decimals
     has_dec = np.abs(dec_part) > 1e-12
@@ -2390,15 +2564,21 @@ def repeated_test(
     obs_af, obs_ent = _avg_freq_and_entropy(x)
     uniq_vals, uniq_counts = np.unique(x, return_counts=True)
 
-    # Assumption check: correlation between integer and decimal portions
+    # Assumption check: correlation between integer part and shuffled decimal digit/fractional part
+    # matching `jfa::repeated_test()` (`stats::cor.test(integers, decimals)`).
     if (
-        float(np.ptp(int_part)) > 1e-12 * max(1.0, float(np.max(np.abs(int_part))))
-        and float(np.ptp(dec_part)) > 1e-12 * max(1.0, float(np.max(np.abs(dec_part))))
+        n >= 3
+        and float(np.ptp(int_part)) > 1e-12 * max(1.0, float(np.max(np.abs(int_part))))
+        and float(np.ptp(dec_digits)) > 1e-12 * max(1.0, float(np.max(np.abs(dec_digits))))
     ):
-        r_res = stats.pearsonr(int_part, dec_part)
+        r_res = stats.pearsonr(int_part, dec_digits)
         r_val = float(r_res.statistic)
         p_cor = float(r_res.pvalue)
-        t_cor = r_val * math.sqrt((n - 2) / max(1e-15, 1.0 - r_val**2)) if abs(r_val) < 1.0 else float("inf")
+        t_cor = (
+            r_val * math.sqrt((n - 2) / max(1e-15, 1.0 - r_val**2))
+            if abs(r_val) < 1.0
+            else math.copysign(float("inf"), r_val)
+        )
     else:
         r_val, t_cor, p_cor = float("nan"), float("nan"), float("nan")
 

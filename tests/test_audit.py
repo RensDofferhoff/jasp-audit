@@ -43,7 +43,15 @@ from jasp_audit import (
     run_number_bunching,
     run_selection,
 )
-from jasp_audit._jfa_engine import audit_prior, digit_test, extract_digits, fairness_selection
+from jasp_audit._jfa_engine import (
+    audit_prior,
+    digit_test,
+    evaluation,
+    evaluation_stratified,
+    extract_digits,
+    fairness_selection,
+    repeated_test,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -1212,3 +1220,358 @@ def test_regression_extract_digits_last_r_jfa_parity():
     matched = r.table("matched_rows").rows
     assert len(matched) == 9
     assert any(row["row"] == 3 and row["value"] == 7450.0 for row in matched)
+
+
+def test_regression_classical_stratified_poststratification_r_jfa_parity(tmp_path: Path):
+    """Regression (`eval_classical_pdata_stratified_tricky_d11`): classical stratified
+    evaluation must use poststratification MC emulation matching `jfa::evaluation()`
+    (`.mcmc_emulate` + `.poststratification`), not quadrature over stratum precisions.
+    """
+    strata_levels = ["Zebra Unit", "Alpha Unit", "Mid Unit"]
+    strata_data = {
+        "Zebra Unit": {"n": 15, "x": 2, "t": 0.9000149298298001, "N_units": 33112.40, "N_items": 20},
+        "Alpha Unit": {"n": 15, "x": 2, "t": 0.7300018265738393, "N_units": 21623.11, "N_items": 20},
+        "Mid Unit": {"n": 14, "x": 3, "t": 0.7200080629230159, "N_units": 32278.99, "N_items": 20},
+    }
+    weights = np.array([33112.40, 21623.11, 32278.99], dtype=np.float64)
+
+    # 1. Binomial poststratification across all three alternatives vs R `jfa::evaluation()` oracle
+    ev_b_less = evaluation_stratified(
+        strata_levels=strata_levels,
+        strata_data=strata_data,
+        strata_weights=weights,
+        method="binomial",
+        conf_level=0.95,
+        materiality=0.15,
+        alternative="less",
+        prior=None,
+        mcmc_seed=42,
+    )
+    assert math.isclose(ev_b_less["mle"], 0.054004622336727, rel_tol=1e-12)
+    assert ev_b_less["lb"] == 0.0
+    # Exact poststratified 95% quantile is 0.19866 (precision 0.14466); buggy quadrature was 0.17886 / 0.12486
+    assert abs(ev_b_less["ub"] - 0.19866460) < 0.0025
+    assert abs(ev_b_less["precision"] - 0.14465998) < 0.0025
+    assert ev_b_less["ub"] > 0.19
+
+    ev_b_2s = evaluation_stratified(
+        strata_levels=strata_levels,
+        strata_data=strata_data,
+        strata_weights=weights,
+        method="binomial",
+        conf_level=0.95,
+        materiality=0.15,
+        alternative="two.sided",
+        prior=None,
+        mcmc_seed=42,
+    )
+    assert abs(ev_b_2s["lb"] - 0.00802718) < 0.0015
+    assert abs(ev_b_2s["ub"] - 0.21872613) < 0.003
+    assert math.isclose(ev_b_2s["precision"], ev_b_2s["ub"] - ev_b_2s["mle"], rel_tol=1e-12)
+
+    ev_b_gt = evaluation_stratified(
+        strata_levels=strata_levels,
+        strata_data=strata_data,
+        strata_weights=weights,
+        method="binomial",
+        conf_level=0.95,
+        materiality=0.15,
+        alternative="greater",
+        prior=None,
+        mcmc_seed=42,
+    )
+    assert ev_b_gt["ub"] == 1.0
+    assert abs(ev_b_gt["lb"] - 0.01121724) < 0.0015
+    assert math.isclose(ev_b_gt["precision"], ev_b_gt["mle"] - ev_b_gt["lb"], rel_tol=1e-12)
+
+    # 2. Poisson poststratification vs R `jfa::evaluation()` oracle
+    ev_p_less = evaluation_stratified(
+        strata_levels=strata_levels,
+        strata_data=strata_data,
+        strata_weights=weights,
+        method="poisson",
+        conf_level=0.95,
+        materiality=0.15,
+        alternative="less",
+        prior=None,
+        mcmc_seed=42,
+    )
+    assert math.isclose(ev_p_less["mle"], 0.054004622336727, rel_tol=1e-12)
+    assert abs(ev_p_less["ub"] - 0.22256074) < 0.003
+    assert abs(ev_p_less["precision"] - 0.16855612) < 0.003
+
+    # 3. Hypergeometric poststratification on integer count strata vs R `jfa::evaluation()` oracle
+    hyp_data = {
+        "S1": {"n": 20, "x": 1, "t": 1.0, "N_units": 500.0, "N_items": 500},
+        "S2": {"n": 25, "x": 2, "t": 2.0, "N_units": 1000.0, "N_items": 1000},
+        "S3": {"n": 15, "x": 1, "t": 1.0, "N_units": 300.0, "N_items": 300},
+    }
+    ev_h_less = evaluation_stratified(
+        strata_levels=["S1", "S2", "S3"],
+        strata_data=hyp_data,
+        strata_weights=np.array([500.0, 1000.0, 300.0]),
+        method="hypergeometric",
+        conf_level=0.95,
+        materiality=0.15,
+        alternative="less",
+        prior=None,
+        mcmc_seed=42,
+    )
+    assert math.isclose(ev_h_less["mle"], 0.06944444444444445, rel_tol=1e-12)
+    assert abs(ev_h_less["ub"] - 0.18055556) < 0.003
+    assert abs(ev_h_less["precision"] - 0.11111111) < 0.003
+
+    # 4. Edge cases: zero-taint stratum & negative net-taint stratum (must not raise on alpha <= 0)
+    ev_zero = evaluation_stratified(
+        strata_levels=["A", "B"],
+        strata_data={
+            "A": {"n": 5, "x": 0, "t": 0.0, "N_units": 500.0, "N_items": 5},
+            "B": {"n": 5, "x": 1, "t": 0.2, "N_units": 500.0, "N_items": 5},
+        },
+        strata_weights=np.array([500.0, 500.0]),
+        method="binomial",
+        conf_level=0.95,
+        materiality=0.10,
+        alternative="two.sided",
+        prior=None,
+        mcmc_seed=42,
+    )
+    assert ev_zero["lb"] >= 0.0 and ev_zero["lb"] < 1e-6
+    assert abs(ev_zero["ub"] - 0.420394) < 0.003
+
+    ev_neg = evaluation_stratified(
+        strata_levels=["A", "B"],
+        strata_data={
+            "A": {"n": 5, "x": 1, "t": -0.2, "N_units": 500.0, "N_items": 5},
+            "B": {"n": 5, "x": 1, "t": 0.2, "N_units": 500.0, "N_items": 5},
+        },
+        strata_weights=np.array([500.0, 500.0]),
+        method="binomial",
+        conf_level=0.95,
+        materiality=0.10,
+        alternative="less",
+        prior=None,
+        mcmc_seed=42,
+    )
+    assert math.isclose(ev_neg["mle"], 0.0, abs_tol=1e-12)
+    assert abs(ev_neg["ub"] - 0.353403) < 0.003
+
+    # 5. Single-stratum exact analytical match (zero MC noise)
+    ev_single = evaluation_stratified(
+        strata_levels=["Zebra Unit"],
+        strata_data={"Zebra Unit": strata_data["Zebra Unit"]},
+        strata_weights=np.array([33112.40]),
+        method="binomial",
+        conf_level=0.95,
+        materiality=0.15,
+        alternative="less",
+        prior=None,
+    )
+    ev_direct = evaluation(n=15, x=2, t=0.9000149298298001, method="binomial", conf_level=0.95, materiality=0.15)
+    assert math.isclose(ev_single["ub"], ev_direct["ub"], rel_tol=1e-14)
+    assert math.isclose(ev_single["precision"], ev_direct["precision"], rel_tol=1e-14)
+
+    # 6. Non-parametric Stringer stratified fallback matches aggregated-sample evaluation
+    b_a = np.array([100.0, 200.0, 300.0, 400.0, 500.0])
+    a_a = np.array([80.0, 200.0, 300.0, 420.0, 500.0])
+    b_b = np.array([150.0, 250.0, 350.0, 450.0, 550.0])
+    a_b = np.array([150.0, 200.0, 350.0, 450.0, 550.0])
+    t_a = float(np.sum((b_a - a_a) / b_a))
+    t_b = float(np.sum((b_b - a_b) / b_b))
+    ev_str_strat = evaluation_stratified(
+        strata_levels=["A", "B"],
+        strata_data={
+            "A": {"n": 5, "x": 2, "t": t_a, "N_units": 1500.0, "N_items": 5, "book_values": b_a, "audit_values": a_a, "times": np.ones(5, dtype=np.int64)},
+            "B": {"n": 5, "x": 1, "t": t_b, "N_units": 1750.0, "N_items": 5, "book_values": b_b, "audit_values": a_b, "times": np.ones(5, dtype=np.int64)},
+        },
+        strata_weights=np.array([1500.0, 1750.0]),
+        method="stringer.lta",
+        conf_level=0.95,
+        materiality=0.15,
+        alternative="less",
+        prior=None,
+        lta=True,
+    )
+    ev_str_agg = evaluation(
+        n=10,
+        x=3,
+        t=t_a + t_b,
+        method="stringer.lta",
+        conf_level=0.95,
+        materiality=0.15,
+        lta=True,
+        book_values=np.concatenate([b_a, b_b]),
+        audit_values=np.concatenate([a_a, a_b]),
+        times=np.ones(10, dtype=np.int64),
+    )
+    assert math.isclose(ev_str_strat["ub"], ev_str_agg["ub"], rel_tol=1e-14)
+    assert math.isclose(ev_str_strat["precision"], ev_str_agg["precision"], rel_tol=1e-14)
+
+    # 7. End-to-end D11 classical stratified pdata analysis with non-alphabetical strata order
+    rows_id, rows_bv, rows_av, rows_tm, rows_st = [], [], [], [], []
+    spec = [
+        ("Zebra Unit", 20, 15, 33112.40, 0.9000149298298001),
+        ("Alpha Unit", 20, 15, 21623.11, 0.7300018265738393),
+        ("Mid Unit", 20, 14, 32278.99, 0.7200080629230159),
+    ]
+    idx_counter = 1
+    for st_name, n_pop, n_samp, tot_bv, tot_taint in spec:
+        bv_each = tot_bv / n_pop
+        for j in range(n_pop):
+            rows_id.append(f"TX-{idx_counter:02d}")
+            rows_bv.append(bv_each)
+            if j < n_samp:
+                rows_tm.append(1)
+                # Put exact stratum taint on first two audited items so x=2 and sum(taints)=tot_taint
+                if j == 0:
+                    rows_av.append(bv_each * (1.0 - 0.6 * tot_taint))
+                elif j == 1:
+                    rows_av.append(bv_each * (1.0 - 0.4 * tot_taint))
+                else:
+                    rows_av.append(bv_each)
+            else:
+                rows_tm.append(0)
+                rows_av.append(None)
+            rows_st.append(st_name)
+            idx_counter += 1
+    df_d11 = pl.DataFrame(
+        {
+            "Item ID (#)": rows_id,
+            "Book Value ($)": rows_bv,
+            "Audit Value ($)": rows_av,
+            "Selected (x)": rows_tm,
+            "Stratum #1": pl.Series("Stratum #1", rows_st, dtype=pl.Enum(strata_levels)),
+        }
+    )
+    ds_d11, d2t = make_encoded_dataset(
+        df_d11,
+        tmp_path / "strat_classical_d11",
+    )
+    res_e2e = jasp_run(
+        run_classical_evaluation,
+        ds_d11,
+        {
+            "dataType": "pdata",
+            "id": d2t["Item ID (#)"],
+            "values": d2t["Book Value ($)"],
+            "values.audit": d2t["Audit Value ($)"],
+            "times": d2t["Selected (x)"],
+            "stratum": d2t["Stratum #1"],
+            "materiality_test": True,
+            "materiality_type": "materiality_rel",
+            "materiality_rel_val": 0.15,
+            "conf_level": 0.95,
+            "method": "binomial",
+            "area": "less",
+        },
+        tmp_path=tmp_path / "run_strat_d11",
+    )
+    assert_valid_document(res_e2e.document)
+    assert_no_leaked_tokens(res_e2e.document, check_ids=True)
+    sum_row = res_e2e.table("evaluation_summary").rows[0]
+    assert math.isclose(sum_row["mle"], 0.054004622336727, rel_tol=1e-11)
+    assert abs(sum_row["ub"] - 0.19866460) < 0.0025
+    assert abs(sum_row["precision"] - 0.14465998) < 0.0025
+    assert [r["stratum"] for r in res_e2e.table("evaluation_strata").rows] == strata_levels
+
+
+def test_regression_repeated_test_value_cor_shuffle_modes_r_jfa_parity(tmp_path: Path):
+    """Regression (`bunching_last_tricky_d11`): `value_cor` must correlate integer parts with
+    the shuffle-mode-specific decimal digits (`last`, `lasttwo`, `all`) matching R
+    `jfa::repeated_test()` / `jfa:::.extract_digits(..., include.zero = TRUE)`.
+    """
+    # Exact 60-value `Bunched Fee ($)` column from `audit_tricky_d11.arrow`
+    bunched_fee = np.array(
+        [
+            67.05, 67.6, 29.5, 14.95, 42.25, 13.69, 56.78, 33.53, 14.95, 77.38,
+            42.25, 52.56, 69.38, 61.43, 52.32, 14.95, 23.27, 24.28, 61.29, 55.31,
+            14.95, 48.01, 45.41, 42.25, 29.5, 29.5, 69.81, 69.68, 11.57, 64.89,
+            14.95, 64.41, 64.96, 29.5, 54.71, 14.95, 29.5, 14.95, 18.07, 71.37,
+            29.5, 42.25, 42.25, 63.28, 76.25, 38.94, 40.71, 14.95, 40.04, 32.62,
+            67.97, 22.15, 29.5, 56.13, 25.31, 76.89, 33.22, 22.79, 42.25, 50.33,
+        ],
+        dtype=np.float64,
+    )
+
+    # R `jfa::repeated_test` oracle on `bunched_fee` across all three shuffle modes
+    res_last = repeated_test(bunched_fee, shuffle="last", samples=100, seed=42)
+    vc_last = res_last["value_cor"]
+    assert vc_last["n"] == 60
+    assert vc_last["df"] == 58
+    assert math.isclose(vc_last["r"], 0.126801457211489, rel_tol=1e-10)
+    assert math.isclose(vc_last["t"], 0.973549504746386, rel_tol=1e-10)
+    assert math.isclose(vc_last["p"], 0.334323184940774, rel_tol=1e-10)
+
+    for mode in ("lasttwo", "all"):
+        res_m = repeated_test(bunched_fee, shuffle=mode, samples=100, seed=42)
+        vc_m = res_m["value_cor"]
+        assert math.isclose(vc_m["r"], -0.218650143642769, rel_tol=1e-10)
+        assert math.isclose(vc_m["t"], -1.70648106383094, rel_tol=1e-10)
+        assert math.isclose(vc_m["p"], 0.093268076426131, rel_tol=1e-10)
+
+    # Datasets where "last", "lasttwo", and "all" produce three distinct correlations (R `jfa` oracle)
+    oracle_cases = [
+        (
+            np.array([1.123, 2.456, 3.700, 4.005, 5.999, 6.100]),
+            {"last": -0.6179143807, "lasttwo": 0.0255346592, "all": 0.1112203169},
+        ),
+        (
+            np.array([10.0, 12.5, 14.25, 16.125, 18.005]),
+            {"last": 0.1443375673, "lasttwo": 0.2559453484, "all": -0.2772880648},
+        ),
+        (
+            np.array([-12.34, -29.50, 14.95, 42.25, -5.05, 8.70]),
+            {"last": 0.4948492177, "lasttwo": 0.0555808147, "all": 0.0555808147},
+        ),
+        (
+            np.array([0.0, 12.34, 29.50, 14.95, 0.0, 42.25]),
+            {"last": -0.1145612117, "lasttwo": -0.5405822105, "all": -0.5405822105},
+        ),
+    ]
+    for arr, exp_by_mode in oracle_cases:
+        for mode, exp_r in exp_by_mode.items():
+            out = repeated_test(arr, shuffle=mode, samples=100, seed=1)
+            assert math.isclose(out["value_cor"]["r"], exp_r, abs_tol=1e-9), (mode, out["value_cor"]["r"], exp_r)
+    # Exact zeros excluded (`x != 0`), matching `jfa::repeated_test()`
+    out_z = repeated_test(np.array([0.0, 12.34, 29.50, 14.95, 0.0, 42.25]), shuffle="last", samples=100, seed=1)
+    assert out_z["n"] == 4
+    assert out_z["value_cor"]["df"] == 2
+
+    # 1-decimal data: `last` formats to `.2f` -> all hundredths digits are 0 -> zero variance -> r = NaN
+    one_dec = np.array([1.2, 2.5, 3.8, 4.1, 5.0])
+    assert math.isnan(repeated_test(one_dec, shuffle="last", samples=100, seed=1)["value_cor"]["r"])
+    for mode in ("lasttwo", "all"):
+        assert math.isclose(
+            repeated_test(one_dec, shuffle=mode, samples=100, seed=1)["value_cor"]["r"],
+            -0.3866945956,
+            abs_tol=1e-9,
+        )
+
+    # End-to-end D11 analysis matching `bunching_last_tricky_d11`
+    ds_nb, d2t_nb = make_encoded_dataset(
+        pl.DataFrame({"Bunched Fee ($)": bunched_fee}),
+        tmp_path / "bunching_last_d11",
+    )
+    res_nb = jasp_run(
+        run_number_bunching,
+        ds_nb,
+        {
+            "values": d2t_nb["Bunched Fee ($)"],
+            "avgFrequency": True,
+            "entropy": True,
+            "shuffle": "last",
+            "correlationTable": True,
+            "summaryTable": True,
+            "noSamples": 200,
+            "seed": 42,
+        },
+        tmp_path=tmp_path / "run_bunching_last_d11",
+    )
+    assert_valid_document(res_nb.document)
+    assert_no_leaked_tokens(res_nb.document, check_ids=True)
+    vc_row = res_nb.table("assumption_checks").rows[0]
+    assert vc_row["n"] == 60
+    assert vc_row["df"] == 58
+    assert math.isclose(vc_row["cor"], 0.126801457211489, rel_tol=1e-10)
+    assert math.isclose(vc_row["t"], 0.973549504746386, rel_tol=1e-10)
+    assert math.isclose(vc_row["pvalue"], 0.334323184940774, rel_tol=1e-10)
