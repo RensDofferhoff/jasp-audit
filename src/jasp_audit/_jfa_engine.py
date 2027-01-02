@@ -2410,8 +2410,15 @@ def digit_test(
             }
         )
 
-    # Robustness curve across Dirichlet concentration alpha in [1, 50]
-    conc_grid = np.unique(np.concatenate([[1.0, float(concentration)], np.linspace(1.0, 50.0, 50)]))
+    # Robustness curve across Dirichlet concentration alpha in [1, 101] (matches Classic & R NG)
+    conc_grid = np.unique(
+        np.concatenate(
+            [
+                [1.0, 10.0, 50.0, float(concentration)],
+                np.arange(1.0, 101.0 + 1e-9, 0.5),
+            ]
+        )
+    )
     conc_grid = np.sort(conc_grid)
     rob_bf10 = np.array(
         [
@@ -2421,27 +2428,36 @@ def digit_test(
         dtype=np.float64,
     )
 
-    # Sequential BF trajectory across observations 1..n
+    # Sequential BF trajectory across observations 0..n (including Ultraconcentrated alpha = 50)
     step = max(1, n // 200)
-    seq_ns = list(range(1, n + 1, step))
-    if seq_ns[-1] != n:
-        seq_ns.append(n)
-    seq_bf10 = []
-    seq_bf10_1 = []
-    seq_bf10_10 = []
+    seq_steps = list(range(1, n + 1, step))
+    if seq_steps[-1] != n:
+        seq_steps.append(n)
+    seq_ns = [0] + seq_steps
+    seq_bf10 = [1.0]
+    seq_bf10_1 = [1.0]
+    seq_bf10_10 = [1.0]
+    seq_bf10_50 = [1.0]
     # Map each valid digit to 0..k-1
     offset = 10 if check == "firsttwo" else 1
     d_idx = valid_digits - offset
     cum_counts = np.zeros(k, dtype=np.int64)
     prev_m = 0
-    for m in seq_ns:
+    alphas_1 = [1.0] * k
+    alphas_10 = [10.0] * k
+    alphas_50 = [50.0] * k
+    thetas_list = exp_props.tolist()
+    for m in seq_steps:
         for pos in range(prev_m, m):
             cum_counts[d_idx[pos]] += 1
         prev_m = m
         c_list = cum_counts.tolist()
-        seq_bf10.append(float(jb.multinomial_bf(c_list, alphas=alphas, thetas=exp_props.tolist())["bf10"]))
-        seq_bf10_1.append(float(jb.multinomial_bf(c_list, alphas=[1.0] * k, thetas=exp_props.tolist())["bf10"]))
-        seq_bf10_10.append(float(jb.multinomial_bf(c_list, alphas=[10.0] * k, thetas=exp_props.tolist())["bf10"]))
+        seq_bf10.append(float(jb.multinomial_bf(c_list, alphas=alphas, thetas=thetas_list)["bf10"]))
+        seq_bf10_1.append(float(jb.multinomial_bf(c_list, alphas=alphas_1, thetas=thetas_list)["bf10"]))
+        seq_bf10_10.append(float(jb.multinomial_bf(c_list, alphas=alphas_10, thetas=thetas_list)["bf10"]))
+        seq_bf10_50.append(float(jb.multinomial_bf(c_list, alphas=alphas_50, thetas=thetas_list)["bf10"]))
+
+    deviation = [bool(pr["exp"] <= pr["lb"] or pr["exp"] >= pr["ub"]) for pr in per_digit_rows]
 
     return {
         "n": n,
@@ -2451,6 +2467,7 @@ def digit_test(
         "expected": exp_counts.tolist(),
         "obs_props": obs_props.tolist(),
         "exp_props": exp_props.tolist(),
+        "deviation": deviation,
         "chi2": chi2_stat,
         "df": df,
         "pvalue": p_value,
@@ -2466,6 +2483,7 @@ def digit_test(
             "bf10_user": seq_bf10,
             "bf10_a1": seq_bf10_1,
             "bf10_a10": seq_bf10_10,
+            "bf10_a50": seq_bf10_50,
         },
     }
 

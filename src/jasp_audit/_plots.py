@@ -763,6 +763,119 @@ def plot_book_audit_scatter(
 # ---------------------------------------------------------------------------
 
 
+def _format_bf_compact(val: float, is_log: bool = False) -> str:
+    if not math.isfinite(val):
+        return "\u221e" if val > 0 else "-\u221e"
+    if is_log:
+        return f"{val:.3f}"
+    if val == 0.0:
+        return "< 1e-300"
+    if val >= 1000.0 or val < 0.001:
+        return f"{val:.2e}"
+    return f"{val:.3f}"
+
+
+def _jeffreys_right_margin_panel(
+    *,
+    y_dom_lo: float,
+    y_dom_hi: float,
+    bf_type: str,
+    height: int = 320,
+    width: int = 104,
+) -> tuple[list[float], alt.Chart | None]:
+    """Return `(cutoff_rules_in_range, right_margin_panel)` with collision-free Jeffreys labels."""
+    is_log = bf_type == "logBF10"
+    top_lbl = "H\u2080" if bf_type == "BF01" else "H\u2081"
+    bot_lbl = "H\u2081" if bf_type == "BF01" else "H\u2080"
+
+    def to_y(bf_pos: float) -> float:
+        return math.log(bf_pos) if is_log else bf_pos
+
+    def to_px(yv: float) -> float:
+        if is_log:
+            span = max(1e-9, y_dom_hi - y_dom_lo)
+            return float(height) * (y_dom_hi - yv) / span
+        lo_l = math.log10(max(1e-300, y_dom_lo))
+        hi_l = math.log10(max(1e-300, y_dom_hi))
+        span = max(1e-9, hi_l - lo_l)
+        return float(height) * (hi_l - math.log10(max(1e-300, yv))) / span
+
+    cutoffs_raw = [1.0 / 100.0, 1.0 / 30.0, 1.0 / 10.0, 1.0 / 3.0, 3.0, 10.0, 30.0, 100.0]
+    cut_in = [to_y(c) for c in cutoffs_raw if y_dom_lo < to_y(c) < y_dom_hi]
+
+    # Ordered bands (priority order: Extreme & Anecdotal first, then intermediate)
+    bands = [
+        (100.0, 1e300, f"Extreme ({top_lbl})", 0),
+        (1e-300, 1.0 / 100.0, f"Extreme ({bot_lbl})", 0),
+        (1.0, 3.0, f"Anecdotal ({top_lbl})", 1),
+        (1.0 / 3.0, 1.0, f"Anecdotal ({bot_lbl})", 1),
+        (3.0, 10.0, f"Moderate ({top_lbl})", 2),
+        (1.0 / 10.0, 1.0 / 3.0, f"Moderate ({bot_lbl})", 2),
+        (10.0, 30.0, f"Strong ({top_lbl})", 3),
+        (1.0 / 30.0, 1.0 / 10.0, f"Strong ({bot_lbl})", 3),
+        (30.0, 100.0, f"Very strong ({top_lbl})", 4),
+        (1.0 / 100.0, 1.0 / 30.0, f"Very strong ({bot_lbl})", 4),
+    ]
+    candidates: list[tuple[int, float, float, str]] = []
+    for b_lo, b_hi, txt, prio in bands:
+        ylo = max(to_y(b_lo) if b_lo > 1e-200 else y_dom_lo, y_dom_lo)
+        yhi = min(to_y(b_hi) if b_hi < 1e200 else y_dom_hi, y_dom_hi)
+        if yhi <= ylo:
+            continue
+        px_hi = to_px(yhi)
+        px_lo = to_px(ylo)
+        band_px = abs(px_lo - px_hi)
+        if band_px < 12.0:
+            continue
+        y_mid = 0.5 * (ylo + yhi) if is_log else math.sqrt(ylo * yhi)
+        px_mid = to_px(y_mid)
+        candidates.append((prio, px_mid, y_mid, txt))
+
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    accepted_px: list[float] = []
+    label_rows: list[dict[str, Any]] = []
+    min_gap_px = 14.0
+    for _, px_mid, y_mid, txt in candidates:
+        if all(abs(px_mid - p) >= min_gap_px for p in accepted_px):
+            accepted_px.append(px_mid)
+            label_rows.append({"y": float(y_mid), "evidence": txt})
+
+    if not label_rows:
+        return cut_in, None
+
+    y_scale = (
+        alt.Scale(type="linear", domain=[y_dom_lo, y_dom_hi], nice=False)
+        if is_log
+        else alt.Scale(type="log", domain=[y_dom_lo, y_dom_hi], nice=False)
+    )
+    lbl_df = pl.DataFrame(label_rows)
+    ev_layers: list[alt.Chart] = []
+    ref_val = 0.0 if is_log else 1.0
+    if y_dom_lo <= ref_val <= y_dom_hi:
+        ev_layers.append(
+            alt.Chart(pl.DataFrame({"y": [ref_val]}))
+            .mark_rule(opacity=0.45, strokeWidth=1.0, clip=True)
+            .encode(y=alt.Y("y:Q", axis=None, scale=y_scale))
+        )
+    if cut_in:
+        ev_layers.append(
+            alt.Chart(pl.DataFrame({"y": cut_in}))
+            .mark_rule(strokeDash=[3, 3], opacity=0.25, strokeWidth=0.9, clip=True)
+            .encode(y=alt.Y("y:Q", axis=None, scale=y_scale))
+        )
+    ev_layers.append(
+        alt.Chart(lbl_df)
+        .mark_text(align="left", baseline="middle", fontSize=9.5, opacity=0.78, clip=True)
+        .encode(
+            x=alt.value(4),
+            y=alt.Y("y:Q", axis=None, scale=y_scale),
+            text="evidence:N",
+        )
+    )
+    panel = alt.layer(*ev_layers).properties(width=width, height=height)
+    return cut_in, panel
+
+
 def plot_sequential_bf(
     *,
     n_vals: np.ndarray | list[int],
@@ -784,27 +897,89 @@ def plot_sequential_bf(
             )
 
     # Multi-series sequential BF chart (e.g. Benford prior concentration comparison)
+    is_log = bf_type == "logBF10"
     rows: list[dict[str, Any]] = []
     series_map = {"User prior": bfs.tolist()}
     if extra_series:
         series_map.update(extra_series)
     order = list(series_map.keys())
+    all_y: list[float] = []
     for label, arr in series_map.items():
         for n_i, b_i in zip(ns.tolist(), arr):
             if b_i is not None and math.isfinite(b_i) and b_i > 0:
-                val = (1.0 / b_i) if bf_type == "BF01" else (math.log(b_i) if bf_type == "logBF10" else b_i)
+                val = (1.0 / b_i) if bf_type == "BF01" else (math.log(b_i) if is_log else b_i)
                 if math.isfinite(val):
                     rows.append({"n": n_i, "bf": val, "series": label})
-    df = pl.DataFrame(rows) if rows else pl.DataFrame({"n": [1], "bf": [1.0], "series": ["User prior"]})
-    y_title = "Log(BF\u2081\u2080)" if bf_type == "logBF10" else ("BF\u2080\u2081" if bf_type == "BF01" else "BF\u2081\u2080")
-    y_scale = alt.Scale(type="linear") if bf_type == "logBF10" else alt.Scale(type="log")
-    line = (
+                    all_y.append(val)
+    ref_val = 0.0 if is_log else 1.0
+    if not rows:
+        rows = [{"n": 0, "bf": ref_val, "series": "User prior"}]
+        all_y = [ref_val]
+
+    df = pl.DataFrame(rows)
+    y_title = "Log(BF\u2081\u2080)" if is_log else ("BF\u2080\u2081" if bf_type == "BF01" else "BF\u2081\u2080")
+
+    if is_log:
+        lo_raw = min(min(all_y), ref_val)
+        hi_raw = max(max(all_y), ref_val)
+        pad = max(0.5, 0.08 * (hi_raw - lo_raw))
+        y_dom_lo, y_dom_hi = lo_raw - pad, hi_raw + pad
+        y_scale = alt.Scale(type="linear", domain=[y_dom_lo, y_dom_hi], nice=False)
+    else:
+        pos_y = [v for v in all_y if v > 0] + [1.0]
+        lo_exp = math.floor(math.log10(min(pos_y)))
+        hi_exp = math.ceil(math.log10(max(pos_y)))
+        if hi_exp <= lo_exp:
+            hi_exp = lo_exp + 1
+        y_dom_lo = 10.0**lo_exp
+        y_dom_hi = 10.0**hi_exp
+        y_scale = alt.Scale(type="log", domain=[y_dom_lo, y_dom_hi], nice=False)
+
+    palette = ["#0F172A", "#64748B", "#D97706", "#2563EB", "#059669", "#9333EA"]
+    dashes = [[1, 0], [2, 2], [6, 4], [8, 3, 2, 3], [4, 2], [10, 4]]
+    color_range = [palette[i % len(palette)] for i in range(len(order))]
+    dash_range = [dashes[i % len(dashes)] for i in range(len(order))]
+
+    cut_in, ev_panel = _jeffreys_right_margin_panel(
+        y_dom_lo=y_dom_lo,
+        y_dom_hi=y_dom_hi,
+        bf_type=bf_type,
+        height=320,
+        width=104,
+    )
+
+    main_layers: list[alt.Chart] = []
+    if cut_in:
+        main_layers.append(
+            alt.Chart(pl.DataFrame({"y": cut_in}))
+            .mark_rule(strokeDash=[3, 3], opacity=0.28, strokeWidth=1.0, clip=True)
+            .encode(y=alt.Y("y:Q", title=y_title, scale=y_scale))
+        )
+    main_layers.append(
+        alt.Chart(pl.DataFrame({"y": [ref_val]}))
+        .mark_rule(opacity=0.65, strokeWidth=1.2, clip=True)
+        .encode(y=alt.Y("y:Q", title=y_title, scale=y_scale))
+    )
+    main_layers.append(
         alt.Chart(df)
-        .mark_line(strokeWidth=2, clip=True)
+        .mark_line(strokeWidth=2.0, clip=True)
         .encode(
             x=alt.X("n:Q", title="Sample size (n)"),
             y=alt.Y("bf:Q", title=y_title, scale=y_scale),
-            color=alt.Color("series:N", title="Prior", sort=order),
+            color=alt.Color(
+                "series:N",
+                title="Prior",
+                sort=order,
+                scale=alt.Scale(domain=order, range=color_range),
+                legend=alt.Legend(title="Prior", labelLimit=0),
+            ),
+            strokeDash=alt.StrokeDash(
+                "series:N",
+                title="Prior",
+                sort=order,
+                scale=alt.Scale(domain=order, range=dash_range),
+                legend=alt.Legend(title="Prior", labelLimit=0),
+            ),
             tooltip=[
                 alt.Tooltip("series:N", title="Prior"),
                 alt.Tooltip("n:Q", title="n"),
@@ -812,18 +987,15 @@ def plot_sequential_bf(
             ],
         )
     )
-    ref_val = 0.0 if bf_type == "logBF10" else 1.0
-    ref = (
-        alt.Chart(pl.DataFrame({"y": [ref_val]}))
-        .mark_rule(strokeDash=[4, 4], color="#64748B", clip=True)
-        .encode(y=alt.Y("y:Q", title=y_title, scale=y_scale))
+    main_chart = (
+        alt.layer(*main_layers)
+        .resolve_scale(color="shared", strokeDash="shared")
+        .resolve_legend(color="shared", strokeDash="shared")
+        .properties(width=430, height=320)
     )
-    return (
-        alt.layer(ref, line)
-        .resolve_scale(color="shared")
-        .resolve_legend(color="shared")
-        .properties(width=480, height=320)
-    )
+    if ev_panel is not None:
+        return alt.hconcat(main_chart, ev_panel, spacing=4)
+    return main_chart
 
 
 # ---------------------------------------------------------------------------
@@ -887,23 +1059,115 @@ def plot_benford_observed_expected(
     digits: list[int],
     obs_props: list[float],
     exp_props: list[float],
+    lb: list[float] | None = None,
+    ub: list[float] | None = None,
+    deviation: list[bool] | None = None,
     reference_label: str = "Benford's law",
     digit_label: str = "Leading digit",
 ) -> alt.Chart:
     d_strs = [str(d) for d in digits]
-    df = pl.DataFrame(
+    has_dev = deviation is not None and len(deviation) == len(digits) and any(bool(v) for v in deviation)
+    bar_cats = (
+        ["Deviation" if bool(v) else "Expected" for v in deviation]
+        if (has_dev and deviation is not None)
+        else ["Expected"] * len(d_strs)
+    )
+    cat_order = ["Expected", "Deviation", "Observed"] if has_dev else ["Expected", "Observed"]
+    cat_colors = ["#94A3B8", "#DC2626", "#2563EB"] if has_dev else ["#94A3B8", "#2563EB"]
+    col_enc = alt.Color(
+        "category:N",
+        title="Series",
+        sort=cat_order,
+        scale=alt.Scale(domain=cat_order, range=cat_colors),
+        legend=alt.Legend(title="Series"),
+    )
+
+    df_bars = pl.DataFrame(
         {
             "digit": d_strs,
             "observed": [float(v) for v in obs_props],
             "expected": [float(v) for v in exp_props],
+            "category": bar_cats,
         }
     )
+    df_obs = pl.DataFrame(
+        {
+            "digit": d_strs,
+            "observed": [float(v) for v in obs_props],
+            "expected": [float(v) for v in exp_props],
+            "category": ["Observed"] * len(d_strs),
+        }
+    )
+
     bars = (
-        alt.Chart(df)
-        .mark_bar(opacity=0.65, color="#94A3B8", clip=True)
+        alt.Chart(df_bars)
+        .mark_bar(opacity=0.65, clip=True)
+        .encode(
+            x=alt.X("digit:O", sort=d_strs, title=digit_label),
+            y=alt.Y("expected:Q", title="Relative frequency"),
+            color=col_enc,
+            tooltip=[
+                alt.Tooltip("digit:O", title=digit_label),
+                alt.Tooltip("expected:Q", title=reference_label, format=".4f"),
+                alt.Tooltip("observed:Q", title="Observed", format=".4f"),
+            ],
+        )
+    )
+    layers: list[alt.Chart] = [bars]
+
+    if lb is not None and ub is not None and len(lb) == len(digits) and len(ub) == len(digits):
+        ci_rows = [
+            {"digit": ds, "lb": float(lo), "ub": float(hi)}
+            for ds, lo, hi in zip(d_strs, lb, ub)
+            if math.isfinite(lo) and math.isfinite(hi)
+        ]
+        if ci_rows:
+            ci_df = pl.DataFrame(ci_rows)
+            layers.append(
+                alt.Chart(ci_df)
+                .mark_rule(strokeWidth=1.4, color="#1E293B", clip=True)
+                .encode(
+                    x=alt.X("digit:O", sort=d_strs, title=digit_label),
+                    y=alt.Y("lb:Q", title="Relative frequency"),
+                    y2=alt.Y2("ub:Q"),
+                )
+            )
+            cap_rows = []
+            for r in ci_rows:
+                cap_rows.append({"digit": r["digit"], "y": r["lb"]})
+                cap_rows.append({"digit": r["digit"], "y": r["ub"]})
+            cap_df = pl.DataFrame(cap_rows)
+            layers.append(
+                alt.Chart(cap_df)
+                .mark_tick(
+                    orient="horizontal",
+                    thickness=1.4,
+                    size=10 if len(digits) <= 15 else 4,
+                    color="#1E293B",
+                    clip=True,
+                )
+                .encode(
+                    x=alt.X("digit:O", sort=d_strs, title=digit_label),
+                    y=alt.Y("y:Q", title="Relative frequency"),
+                )
+            )
+
+    obs_line = (
+        alt.Chart(df_obs)
+        .mark_line(strokeWidth=2, clip=True)
         .encode(
             x=alt.X("digit:O", sort=d_strs, title=digit_label),
             y=alt.Y("observed:Q", title="Relative frequency"),
+            color=col_enc,
+        )
+    )
+    obs_pts = (
+        alt.Chart(df_obs)
+        .mark_point(filled=True, size=60 if len(digits) <= 15 else 25, clip=True)
+        .encode(
+            x=alt.X("digit:O", sort=d_strs, title=digit_label),
+            y=alt.Y("observed:Q", title="Relative frequency"),
+            color=col_enc,
             tooltip=[
                 alt.Tooltip("digit:O", title=digit_label),
                 alt.Tooltip("observed:Q", title="Observed", format=".4f"),
@@ -911,27 +1175,14 @@ def plot_benford_observed_expected(
             ],
         )
     )
-    ref_line = (
-        alt.Chart(df)
-        .mark_line(color="#2563EB", strokeWidth=2, clip=True)
-        .encode(
-            x=alt.X("digit:O", sort=d_strs, title=digit_label),
-            y=alt.Y("expected:Q", title="Relative frequency"),
-        )
+    layers.extend([obs_line, obs_pts])
+
+    return (
+        alt.layer(*layers)
+        .resolve_scale(color="shared")
+        .resolve_legend(color="shared")
+        .properties(width=540 if len(digits) > 15 else 460, height=320)
     )
-    ref_pts = (
-        alt.Chart(df)
-        .mark_point(filled=True, size=60 if len(digits) <= 15 else 25, color="#2563EB", clip=True)
-        .encode(
-            x=alt.X("digit:O", sort=d_strs, title=digit_label),
-            y=alt.Y("expected:Q", title="Relative frequency"),
-            tooltip=[
-                alt.Tooltip("digit:O", title=digit_label),
-                alt.Tooltip("expected:Q", title=reference_label, format=".4f"),
-            ],
-        )
-    )
-    return alt.layer(bars, ref_line, ref_pts).properties(width=520 if len(digits) > 15 else 460, height=320)
 
 
 def plot_bf_robustness_concentration(
@@ -941,22 +1192,98 @@ def plot_bf_robustness_concentration(
     user_concentration: float,
     bf_type: str = "BF10",
 ) -> alt.Chart:
-    y_title = "Log(BF\u2081\u2080)" if bf_type == "logBF10" else ("BF\u2080\u2081" if bf_type == "BF01" else "BF\u2081\u2080")
-    rows = []
+    is_log = bf_type == "logBF10"
+    y_title = "Log(BF\u2081\u2080)" if is_log else ("BF\u2080\u2081" if bf_type == "BF01" else "BF\u2081\u2080")
+    rows: list[dict[str, float]] = []
     for c, b in zip(concentrations, bf10_vals):
-        if b is not None and math.isfinite(b) and b > 0:
-            y_v = (1.0 / b) if bf_type == "BF01" else (math.log(b) if bf_type == "logBF10" else b)
-            if math.isfinite(y_v):
+        if c is not None and b is not None and math.isfinite(c) and math.isfinite(b) and b > 0:
+            y_v = (1.0 / b) if bf_type == "BF01" else (math.log(b) if is_log else b)
+            if math.isfinite(y_v) and (is_log or y_v > 0):
                 rows.append({"concentration": float(c), "bf": float(y_v)})
+    ref_val = 0.0 if is_log else 1.0
     if not rows:
-        rows = [{"concentration": float(user_concentration), "bf": 0.0 if bf_type == "logBF10" else 1.0}]
+        rows = [{"concentration": float(user_concentration), "bf": ref_val}]
+    rows.sort(key=lambda r: r["concentration"])
+
     df = pl.DataFrame(rows)
-    y_scale = alt.Scale(type="linear") if bf_type == "logBF10" else alt.Scale(type="log")
+    c_min = rows[0]["concentration"]
+    c_max = rows[-1]["concentration"]
+    if c_max <= c_min:
+        c_min, c_max = c_min - 1.0, c_max + 1.0
+    c_pad = max(1.0, 0.015 * (c_max - c_min))
+    x_scale = alt.Scale(domain=[max(0.0, c_min - c_pad), c_max + c_pad], zero=False, nice=False)
+
+    ys = [r["bf"] for r in rows]
+    y_min_data, y_max_data = min(ys), max(ys)
+    if is_log:
+        show_ref = (y_min_data - 2.0 <= 0.0 <= y_max_data + 2.0)
+        y_scale = alt.Scale(type="linear")
+    else:
+        show_ref = (y_min_data <= 100.0 and y_max_data >= 0.01)
+        if show_ref:
+            y_scale = alt.Scale(type="log")
+        else:
+            lo_exp = math.floor(math.log10(max(1e-300, y_min_data)))
+            hi_exp = math.ceil(math.log10(max(1e-300, y_max_data)))
+            if hi_exp <= lo_exp:
+                hi_exp = lo_exp + 1
+            y_scale = alt.Scale(type="log", domain=[10.0**lo_exp, 10.0**hi_exp], nice=False)
+
+    # Key reference markers (placed in legend — zero floating text colliding with curve)
+    max_row = max(rows, key=lambda r: r["bf"])
+    user_row = min(rows, key=lambda r: abs(r["concentration"] - float(user_concentration)))
+    marker_specs: list[tuple[str, float, float, str, str]] = [
+        (
+            f"Max {y_title} (\u03b1 = {max_row['concentration']:g}): {_format_bf_compact(max_row['bf'], is_log)}",
+            max_row["concentration"],
+            max_row["bf"],
+            "#DC2626",
+            "circle",
+        ),
+        (
+            f"User prior (\u03b1 = {float(user_concentration):g}): {_format_bf_compact(user_row['bf'], is_log)}",
+            float(user_concentration),
+            user_row["bf"],
+            "#2563EB",
+            "diamond",
+        ),
+    ]
+    for anchor_c, anchor_name, col, shp in (
+        (1.0, "Uniform (\u03b1 = 1)", "#0F172A", "square"),
+        (10.0, "Concentrated (\u03b1 = 10)", "#059669", "triangle-up"),
+        (50.0, "Ultraconcentrated (\u03b1 = 50)", "#D97706", "triangle-down"),
+    ):
+        if c_min - 1e-9 <= anchor_c <= c_max + 1e-9:
+            a_row = min(rows, key=lambda r: abs(r["concentration"] - anchor_c))
+            if abs(a_row["concentration"] - anchor_c) <= 1.0:
+                marker_specs.append(
+                    (
+                        f"{anchor_name}: {_format_bf_compact(a_row['bf'], is_log)}",
+                        a_row["concentration"],
+                        a_row["bf"],
+                        col,
+                        shp,
+                    )
+                )
+
+    m_labels = [m[0] for m in marker_specs]
+    m_colors = [m[3] for m in marker_specs]
+    m_shapes = [m[4] for m in marker_specs]
+    # Draw User prior and Max BF on top of anchor markers while preserving legend order
+    draw_specs = marker_specs[2:] + [marker_specs[1], marker_specs[0]]
+    m_df = pl.DataFrame(
+        {
+            "label": [m[0] for m in draw_specs],
+            "concentration": [m[1] for m in draw_specs],
+            "bf": [m[2] for m in draw_specs],
+        }
+    )
+
     curve = (
         alt.Chart(df)
-        .mark_line(strokeWidth=2, color="#1D4ED8", clip=True)
+        .mark_line(strokeWidth=2.0, color="#0F172A", clip=True)
         .encode(
-            x=alt.X("concentration:Q", title="Dirichlet concentration (\u03b1)"),
+            x=alt.X("concentration:Q", title="Dirichlet concentration (\u03b1)", scale=x_scale),
             y=alt.Y("bf:Q", title=y_title, scale=y_scale),
             tooltip=[
                 alt.Tooltip("concentration:Q", title="\u03b1", format=".2f"),
@@ -964,27 +1291,48 @@ def plot_bf_robustness_concentration(
             ],
         )
     )
-    user_bf = min(rows, key=lambda r: abs(r["concentration"] - user_concentration))["bf"]
-    u_df = pl.DataFrame({"concentration": [float(user_concentration)], "bf": [float(user_bf)]})
-    u_pt = (
-        alt.Chart(u_df)
-        .mark_point(filled=True, size=90, color="#DC2626", clip=True)
+    pts = (
+        alt.Chart(m_df)
+        .mark_point(filled=True, size=90, clip=True)
         .encode(
-            x=alt.X("concentration:Q", title="Dirichlet concentration (\u03b1)"),
+            x=alt.X("concentration:Q", title="Dirichlet concentration (\u03b1)", scale=x_scale),
             y=alt.Y("bf:Q", title=y_title, scale=y_scale),
+            color=alt.Color(
+                "label:N",
+                title="Prior",
+                sort=m_labels,
+                scale=alt.Scale(domain=m_labels, range=m_colors),
+                legend=alt.Legend(title="Prior", labelLimit=0),
+            ),
+            shape=alt.Shape(
+                "label:N",
+                title="Prior",
+                sort=m_labels,
+                scale=alt.Scale(domain=m_labels, range=m_shapes),
+                legend=alt.Legend(title="Prior", labelLimit=0),
+            ),
             tooltip=[
-                alt.Tooltip("concentration:Q", title="User \u03b1", format=".2f"),
+                alt.Tooltip("label:N", title="Prior"),
+                alt.Tooltip("concentration:Q", title="\u03b1", format=".2f"),
                 alt.Tooltip("bf:Q", title=y_title, format=".3g"),
             ],
         )
     )
-    ref_val = 0.0 if bf_type == "logBF10" else 1.0
-    ref = (
-        alt.Chart(pl.DataFrame({"y": [ref_val]}))
-        .mark_rule(strokeDash=[4, 4], color="#64748B", clip=True)
-        .encode(y=alt.Y("y:Q", title=y_title, scale=y_scale))
+
+    layers: list[alt.Chart] = []
+    if show_ref:
+        layers.append(
+            alt.Chart(pl.DataFrame({"y": [ref_val]}))
+            .mark_rule(strokeDash=[4, 4], color="#64748B", clip=True)
+            .encode(y=alt.Y("y:Q", title=y_title, scale=y_scale))
+        )
+    layers.extend([curve, pts])
+    return (
+        alt.layer(*layers)
+        .resolve_scale(color="shared", shape="shared")
+        .resolve_legend(color="shared", shape="shared")
+        .properties(width=460, height=320)
     )
-    return alt.layer(ref, curve, u_pt).properties(width=480, height=320)
 
 
 # ---------------------------------------------------------------------------

@@ -246,6 +246,9 @@ def run_benfords_law(data: jasp.Dataset, opts: BenfordsLawOptions) -> jasp.Repor
                         digits=res["digits"],
                         obs_props=res["obs_props"],
                         exp_props=res["exp_props"],
+                        lb=[pr["lb"] for pr in res["per_digit"]],
+                        ub=[pr["ub"] for pr in res["per_digit"]],
+                        deviation=res.get("deviation"),
                         reference_label=dist_title,
                         digit_label=digit_col_title,
                     ),
@@ -270,7 +273,11 @@ def run_benfords_law(data: jasp.Dataset, opts: BenfordsLawOptions) -> jasp.Repor
                         n_vals=seq["n"],
                         bf_vals=seq["bf10_user"],
                         bf_type=opts.bayesFactorType,
-                        extra_series={"Uniform (\u03b1 = 1)": seq["bf10_a1"], "Concentrated (\u03b1 = 10)": seq["bf10_a10"]},
+                        extra_series={
+                            "Uniform prior": seq["bf10_a1"],
+                            "Concentrated prior": seq["bf10_a10"],
+                            "Ultraconcentrated prior": seq["bf10_a50"],
+                        },
                     ),
                 )
 

@@ -801,6 +801,55 @@ def test_benfords_law_exact_parity_and_plots():
     assert "benford_robustness_plot" in r.node_ids
     assert "benford_sequential_plot" in r.node_ids
 
+    # Inspect Benford plot specs for Classic & R NG parity (CI error bars + legend,
+    # [1, 101] robustness range + 5 legend markers with 0 curve-colliding text, and
+    # 4-prior sequential plot including Ultraconcentrated alpha = 50 + right-margin band)
+    oe_spec = r.plot("benford_observed_expected_plot").spec
+    oe_layers = oe_spec["layer"]
+    oe_marks = [ly["mark"]["type"] if isinstance(ly["mark"], dict) else ly["mark"] for ly in oe_layers]
+    assert oe_marks == ["bar", "rule", "tick", "line", "point"]
+    assert oe_layers[0]["encoding"]["y"]["field"] == "expected"
+    assert oe_layers[0]["encoding"]["color"]["field"] == "category"
+    assert oe_layers[0]["encoding"]["color"]["legend"]["title"] == "Series"
+    assert oe_layers[1]["encoding"]["y"]["field"] == "lb"
+    assert oe_layers[1]["encoding"]["y2"]["field"] == "ub"
+    assert oe_layers[3]["encoding"]["y"]["field"] == "observed"
+    assert oe_layers[4]["encoding"]["y"]["field"] == "observed"
+
+    rob_spec = r.plot("benford_robustness_plot").spec
+    rob_layers = rob_spec["layer"]
+    rob_marks = [ly["mark"]["type"] if isinstance(ly["mark"], dict) else ly["mark"] for ly in rob_layers]
+    assert "text" not in rob_marks  # zero floating text colliding with curve
+    rob_line_layer = next(ly for ly in rob_layers if (ly["mark"]["type"] if isinstance(ly["mark"], dict) else ly["mark"]) == "line")
+    rob_pts_layer = next(ly for ly in rob_layers if (ly["mark"]["type"] if isinstance(ly["mark"], dict) else ly["mark"]) == "point")
+    rob_curve_rows = rob_spec["datasets"][rob_line_layer["data"]["name"]]
+    rob_concs = [row["concentration"] for row in rob_curve_rows]
+    assert min(rob_concs) == pytest.approx(1.0)
+    assert max(rob_concs) == pytest.approx(101.0)
+    rob_marker_labels = rob_pts_layer["encoding"]["color"]["scale"]["domain"]
+    assert len(rob_marker_labels) == 5
+    for prefix in ("Max BF", "User prior", "Uniform", "Concentrated", "Ultraconcentrated"):
+        assert any(lbl.startswith(prefix) for lbl in rob_marker_labels), rob_marker_labels
+
+    seq_spec = r.plot("benford_sequential_plot").spec
+    assert "hconcat" in seq_spec and len(seq_spec["hconcat"]) == 2
+    seq_main, seq_ev = seq_spec["hconcat"]
+    seq_main_marks = [ly["mark"]["type"] if isinstance(ly["mark"], dict) else ly["mark"] for ly in seq_main["layer"]]
+    assert "text" not in seq_main_marks  # evidence labels live outside curve frame
+    seq_line_layer = next(ly for ly in seq_main["layer"] if (ly["mark"]["type"] if isinstance(ly["mark"], dict) else ly["mark"]) == "line")
+    seq_series_domain = seq_line_layer["encoding"]["color"]["scale"]["domain"]
+    assert seq_series_domain == [
+        "User prior",
+        "Uniform prior",
+        "Concentrated prior",
+        "Ultraconcentrated prior",
+    ]
+    seq_rows = seq_spec["datasets"][seq_line_layer["data"]["name"]]
+    ultra_rows = [row for row in seq_rows if row["series"] == "Ultraconcentrated prior"]
+    assert len(ultra_rows) >= 2 and ultra_rows[0]["n"] == 0 and ultra_rows[-1]["n"] == 772
+    seq_ev_marks = [ly["mark"]["type"] if isinstance(ly["mark"], dict) else ly["mark"] for ly in seq_ev["layer"]]
+    assert "text" in seq_ev_marks
+
     # Also test firsttwo + uniform + BF01 & last + logBF10
     r_ft = jasp_run(
         run_benfords_law,
