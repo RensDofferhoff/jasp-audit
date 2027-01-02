@@ -134,12 +134,14 @@ def plot_sample_size_distributions(
     df = pl.DataFrame(rows)
     seg_order = ["Expected errors", "Expected error-free"]
     seg_colors = ["#EF4444", "#22C55E"]
+    x_max = max((float(v) for v in sample_sizes if math.isfinite(float(v))), default=1.0)
+    x_scale = alt.Scale(domain=[0.0, max(1.0, x_max * 1.18)], nice=True)
     bars = (
         alt.Chart(df)
         .mark_bar(clip=True)
         .encode(
             y=alt.Y("dist:N", sort=names, title=None),
-            x=alt.X("start:Q", title="Minimum sample size"),
+            x=alt.X("start:Q", title="Minimum sample size", scale=x_scale),
             x2=alt.X2("end:Q"),
             color=alt.Color(
                 "segment:N",
@@ -162,7 +164,7 @@ def plot_sample_size_distributions(
         .mark_text(align="left", dx=5, clip=True)
         .encode(
             y=alt.Y("dist:N", sort=names, title=None),
-            x=alt.X("n:Q", title="Minimum sample size"),
+            x=alt.X("n:Q", title="Minimum sample size", scale=x_scale),
             text="txt:N",
         )
     )
@@ -184,12 +186,14 @@ def plot_sample_size_errors(error_counts: list[int], sample_sizes: list[int]) ->
         }
     )
     colors = ["#22C55E", "#F59E0B", "#EA580C", "#EF4444"][: len(labels)]
+    x_max = max((float(v) for v in sample_sizes if math.isfinite(float(v))), default=1.0)
+    x_scale = alt.Scale(domain=[0.0, max(1.0, x_max * 1.24)], nice=True)
     bars = (
         alt.Chart(df)
         .mark_bar(clip=True)
         .encode(
             y=alt.Y("errors:N", sort=labels, title="Expected errors"),
-            x=alt.X("n:Q", title="Minimum sample size"),
+            x=alt.X("n:Q", title="Minimum sample size", scale=x_scale),
             color=alt.Color("errors:N", scale=alt.Scale(domain=labels, range=colors), legend=None),
             tooltip=[
                 alt.Tooltip("errors:N", title="Expected errors"),
@@ -202,7 +206,7 @@ def plot_sample_size_errors(error_counts: list[int], sample_sizes: list[int]) ->
         .mark_text(align="left", dx=5, clip=True)
         .encode(
             y=alt.Y("errors:N", sort=labels, title="Expected errors"),
-            x=alt.X("n:Q", title="Minimum sample size"),
+            x=alt.X("n:Q", title="Minimum sample size", scale=x_scale),
             text="txt:N",
         )
     )
@@ -342,19 +346,25 @@ def plot_audit_prior_posterior(
             .properties(width=480, height=320)
         )
 
-    # Continuous density (Beta, Gamma, or MCMC draws)
+    # Continuous density (Beta, Gamma, or MCMC draws): match Classic jfa [0, 1] x-range
     x_upper = 1.0
-    if materiality is not None and materiality > 0:
-        x_upper = min(1.0, max(0.05, materiality * 3.0))
-    if posterior is not None and show_posterior:
-        ub = posterior["statistics"].get("ub", float("nan"))
-        if ub is not None and math.isfinite(ub) and ub > 0:
-            x_upper = min(1.0 if likelihood == "binomial" else max(1.0, ub * 1.5), max(x_upper, ub * 1.45))
-    elif likelihood == "poisson":
-        ub0 = prior["statistics"].get("ub", 1.0)
-        x_upper = min(5.0, max(0.1, ub0 * 1.1 if math.isfinite(ub0) else 1.0))
+    if likelihood == "poisson":
+        ub_chk = (
+            posterior["statistics"].get("ub", float("nan"))
+            if (posterior is not None and show_posterior)
+            else prior["statistics"].get("ub", float("nan"))
+        )
+        if ub_chk is not None and math.isfinite(ub_chk) and ub_chk > 1.0:
+            x_upper = min(5.0, ub_chk * 1.2)
 
-    grid = np.linspace(1e-5, max(0.01, x_upper), 300)
+    grid = np.unique(
+        np.concatenate(
+            [
+                np.linspace(1e-5, min(0.25, x_upper), 260),
+                np.linspace(1e-5, x_upper, 280),
+            ]
+        )
+    )
     a0, b0 = float(p_desc["alpha"]), float(p_desc["beta"])
     if likelihood == "poisson":
         pr_y = stats.gamma.pdf(grid, a0, scale=1.0 / b0) if b0 > 0 else np.zeros_like(grid)
@@ -409,11 +419,12 @@ def plot_audit_prior_posterior(
         rows.extend({"theta": float(x), "density": float(y), "dist": "Posterior"} for x, y in zip(grid, po_y))
         order.append("Posterior")
     df = pl.DataFrame(rows)
+    x_scale = alt.Scale(domain=[0.0, float(x_upper)], nice=(x_upper > 1.0))
     lines = (
         alt.Chart(df)
         .mark_line(strokeWidth=2, clip=True)
         .encode(
-            x=alt.X("theta:Q", title="Population misstatement (\u03b8)"),
+            x=alt.X("theta:Q", title="Population misstatement (\u03b8)", scale=x_scale),
             y=alt.Y("density:Q", title="Density"),
             color=alt.Color("dist:N", title="", sort=order),
             strokeDash=alt.StrokeDash(
@@ -429,20 +440,7 @@ def plot_audit_prior_posterior(
             ],
         )
     )
-    layers = [lines]
-    if materiality is not None and 0.0 < materiality <= x_upper:
-        m_df = pl.DataFrame({"m": [float(materiality)]})
-        layers.append(
-            alt.Chart(m_df)
-            .mark_rule(strokeDash=[4, 4], color="#DC2626", clip=True)
-            .encode(x=alt.X("m:Q", title="Population misstatement (\u03b8)"))
-        )
-    return (
-        alt.layer(*layers)
-        .resolve_scale(color="shared")
-        .resolve_legend(color="shared")
-        .properties(width=480, height=320)
-    )
+    return lines.properties(width=480, height=320)
 
 
 # ---------------------------------------------------------------------------
@@ -537,14 +535,17 @@ def plot_evaluation_objectives(
 
     x_title, x_axis = _axis_for_meta(value_meta if is_amount else None, "Monetary value" if is_amount else "Misstatement proportion")
     x_axis_kw: dict[str, Any] = {"axis": x_axis} if x_axis is not None else {}
+    x_max = max((float(v) for v in vals if math.isfinite(float(v))), default=(1.0 if is_amount else 0.05))
+    x_scale = alt.Scale(domain=[0.0, max(1e-6, x_max * 1.25)], nice=True)
 
     df = pl.DataFrame({"label": labels, "value": vals, "text": txt_labels})
+    y_axis_lbl = alt.Axis(labelLimit=240)
     bars = (
         alt.Chart(df)
         .mark_bar(clip=True)
         .encode(
-            y=alt.Y("label:N", sort=labels[::-1], title=None),
-            x=alt.X("value:Q", title=x_title, **x_axis_kw),
+            y=alt.Y("label:N", sort=labels[::-1], title=None, axis=y_axis_lbl),
+            x=alt.X("value:Q", title=x_title, scale=x_scale, **x_axis_kw),
             color=alt.Color("label:N", scale=alt.Scale(domain=labels, range=colors), legend=None),
             tooltip=[
                 alt.Tooltip("label:N", title="Quantity"),
@@ -556,8 +557,8 @@ def plot_evaluation_objectives(
         alt.Chart(df)
         .mark_text(align="left", dx=5, clip=True)
         .encode(
-            y=alt.Y("label:N", sort=labels[::-1], title=None),
-            x=alt.X("value:Q", title=x_title, **x_axis_kw),
+            y=alt.Y("label:N", sort=labels[::-1], title=None, axis=y_axis_lbl),
+            x=alt.X("value:Q", title=x_title, scale=x_scale, **x_axis_kw),
             text="text:N",
         )
     )
@@ -740,15 +741,75 @@ def plot_book_audit_scatter(
     if show_ids and "item_id" in data_dict:
         mis_df = df.filter(pl.col("status") == "Misstated")
         if mis_df.height > 0:
-            layers.append(
-                alt.Chart(mis_df)
-                .mark_text(align="left", dx=6, dy=-4, fontSize=10, clip=True)
-                .encode(
-                    x=alt.X("book:Q", title=bx_title, **bx_kw),
-                    y=alt.Y("audit:Q", title=ay_title, **ay_kw),
-                    text="item_id:N",
+            span = max(1e-6, hi - lo)
+            # Keep up to 10 largest misstatements so crowded origin clusters stay clean and readable
+            mis_rows = mis_df.select(["book", "audit", "item_id"]).to_dicts()
+            if len(mis_rows) > 10:
+                mis_rows.sort(key=lambda r: -abs(float(r["book"]) - float(r["audit"])))
+                mis_rows = mis_rows[:10]
+            mis_rows.sort(key=lambda r: (float(r["audit"]), float(r["book"])))
+
+            n_lbl = len(mis_rows)
+            min_dy = max(0.062 * span, min(0.095 * span, (0.76 * span) / max(1, n_lbl)))
+            ly_vals: list[float] = []
+            for r in mis_rows:
+                y0 = max(lo + 0.04 * span, float(r["audit"]))
+                if ly_vals and y0 < ly_vals[-1] + min_dy:
+                    y0 = ly_vals[-1] + min_dy
+                ly_vals.append(y0)
+            y_cap = hi - 0.05 * span
+            if ly_vals and ly_vals[-1] > y_cap:
+                shift = ly_vals[-1] - y_cap
+                ly_vals = [max(lo + 0.03 * span, yv - shift) for yv in ly_vals]
+
+            right_rows: list[dict[str, Any]] = []
+            left_rows: list[dict[str, Any]] = []
+            for r, ly in zip(mis_rows, ly_vals):
+                bx = float(r["book"])
+                ay = float(r["audit"])
+                if bx > lo + 0.72 * span:
+                    lx = max(lo + 0.16 * span, bx - 0.12 * span)
+                    left_rows.append({"book": bx, "audit": ay, "lx": lx, "ly": ly, "item_id": r["item_id"]})
+                else:
+                    # Place label cleanly to the right of both the point and the 45-degree diagonal
+                    lx = min(hi - 0.18 * span, max(bx + 0.16 * span, ly + 0.06 * span))
+                    if lx <= bx + 0.04 * span:
+                        lx = min(hi - 0.18 * span, bx + 0.14 * span)
+                    right_rows.append({"book": bx, "audit": ay, "lx": lx, "ly": ly, "item_id": r["item_id"]})
+
+            all_ldr = right_rows + left_rows
+            if all_ldr:
+                ldr_df = pl.DataFrame(all_ldr)
+                layers.append(
+                    alt.Chart(ldr_df)
+                    .mark_rule(strokeWidth=0.9, opacity=0.65, clip=True)
+                    .encode(
+                        x=alt.X("book:Q", title=bx_title, **bx_kw),
+                        y=alt.Y("audit:Q", title=ay_title, **ay_kw),
+                        x2=alt.X2("lx:Q"),
+                        y2=alt.Y2("ly:Q"),
+                    )
                 )
-            )
+            if right_rows:
+                layers.append(
+                    alt.Chart(pl.DataFrame(right_rows))
+                    .mark_text(align="left", dx=3, baseline="middle", fontSize=10, clip=True)
+                    .encode(
+                        x=alt.X("lx:Q", title=bx_title, **bx_kw),
+                        y=alt.Y("ly:Q", title=ay_title, **ay_kw),
+                        text="item_id:N",
+                    )
+                )
+            if left_rows:
+                layers.append(
+                    alt.Chart(pl.DataFrame(left_rows))
+                    .mark_text(align="right", dx=-3, baseline="middle", fontSize=10, clip=True)
+                    .encode(
+                        x=alt.X("lx:Q", title=bx_title, **bx_kw),
+                        y=alt.Y("ly:Q", title=ay_title, **ay_kw),
+                        text="item_id:N",
+                    )
+                )
 
     return (
         alt.layer(*layers)
@@ -885,19 +946,95 @@ def plot_sequential_bf(
 ) -> alt.Chart:
     ns = np.asarray(n_vals, dtype=np.int64)
     bfs = np.asarray(bf_vals, dtype=np.float64)
+    is_log = bf_type == "logBF10"
+    ref_val = 0.0 if is_log else 1.0
+    y_title = "Log(BF\u2081\u2080)" if is_log else ("BF\u2080\u2081" if bf_type == "BF01" else "BF\u2081\u2080")
+
     if not extra_series:
-        safe_bfs = np.where(np.isfinite(bfs) & (bfs > 0), bfs, np.nan)
-        valid = np.isfinite(safe_bfs)
-        if int(np.sum(valid)) >= 2:
-            return jg.bf_sequential(
-                n=ns[valid].tolist(),
-                bf10=safe_bfs[valid].tolist(),
-                bf_type="BF10" if bf_type != "BF01" else "BF01",
-                show_evidence_bands=True,
+        # Single-series sequential BF chart with summary pizza header + collision-free right-margin Jeffreys panel
+        valid = np.isfinite(bfs) & (bfs > 0)
+        ns_v = ns[valid]
+        bf_raw_v = bfs[valid]
+        if ns_v.size < 1:
+            ns_v = np.array([0], dtype=np.int64)
+            bf_raw_v = np.array([1.0], dtype=np.float64)
+        y_vals = [
+            (1.0 / float(b)) if bf_type == "BF01" else (math.log(float(b)) if is_log else float(b))
+            for b in bf_raw_v.tolist()
+        ]
+        df_s = pl.DataFrame({"n": ns_v.tolist(), "bf": y_vals})
+
+        if is_log:
+            lo_raw = min(min(y_vals), ref_val)
+            hi_raw = max(max(y_vals), ref_val)
+            pad = max(0.5, 0.08 * (hi_raw - lo_raw))
+            y_dom_lo, y_dom_hi = lo_raw - pad, hi_raw + pad
+            y_scale = alt.Scale(type="linear", domain=[y_dom_lo, y_dom_hi], nice=False)
+        else:
+            pos_y = [v for v in y_vals if v > 0] + [1.0]
+            lo_exp = math.floor(math.log10(min(pos_y)))
+            hi_exp = math.ceil(math.log10(max(pos_y)))
+            if hi_exp <= lo_exp:
+                hi_exp = lo_exp + 1
+            y_dom_lo = 10.0**lo_exp
+            y_dom_hi = 10.0**hi_exp
+            y_scale = alt.Scale(type="log", domain=[y_dom_lo, y_dom_hi], nice=False)
+
+        cut_in, ev_panel = _jeffreys_right_margin_panel(
+            y_dom_lo=y_dom_lo,
+            y_dom_hi=y_dom_hi,
+            bf_type=bf_type,
+            height=320,
+            width=112,
+        )
+
+        main_layers: list[alt.Chart] = []
+        if cut_in:
+            main_layers.append(
+                alt.Chart(pl.DataFrame({"y": cut_in}))
+                .mark_rule(strokeDash=[3, 3], opacity=0.28, strokeWidth=1.0, clip=True)
+                .encode(y=alt.Y("y:Q", title=y_title, scale=y_scale))
             )
+        main_layers.append(
+            alt.Chart(pl.DataFrame({"y": [ref_val]}))
+            .mark_rule(opacity=0.65, strokeWidth=1.2, clip=True)
+            .encode(y=alt.Y("y:Q", title=y_title, scale=y_scale))
+        )
+        main_layers.append(
+            alt.Chart(df_s)
+            .mark_line(point=(ns_v.size <= 80), strokeWidth=2.0, clip=True)
+            .encode(
+                x=alt.X("n:Q", title="n"),
+                y=alt.Y("bf:Q", title=y_title, scale=y_scale),
+                tooltip=[
+                    alt.Tooltip("n:Q", title="n"),
+                    alt.Tooltip("bf:Q", title=y_title, format=".3g"),
+                ],
+            )
+        )
+        main_chart = alt.layer(*main_layers).properties(width=420, height=320)
+        body = alt.hconcat(main_chart, ev_panel, spacing=4) if ev_panel is not None else main_chart
+
+        final_n = int(ns_v[-1])
+        final_bf10 = float(bf_raw_v[-1])
+        final_disp = y_vals[-1]
+        ev_str = jg.jeffreys_evidence_label(final_bf10, hypothesis="two-sided")
+        summary_lines = [
+            f"Final (n = {final_n}): {y_title} = {_format_bf_compact(final_disp, is_log)}",
+            ev_str,
+        ]
+        txt_df = pl.DataFrame([{"line": line, "row": idx} for idx, line in enumerate(summary_lines)])
+        summary = (
+            alt.Chart(txt_df)
+            .mark_text(align="left", baseline="middle", fontSize=11)
+            .encode(x=alt.value(6), y=alt.Y("row:O", axis=None), text="line:N")
+            .properties(width=300, height=64)
+        )
+        pizza = jg.bf_pizza(final_bf10, hypothesis="two-sided", size=76)
+        header = alt.hconcat(summary, pizza, spacing=12).resolve_scale(color="independent")
+        return alt.vconcat(header, body, spacing=6).resolve_scale(color="independent")
 
     # Multi-series sequential BF chart (e.g. Benford prior concentration comparison)
-    is_log = bf_type == "logBF10"
     rows: list[dict[str, Any]] = []
     series_map = {"User prior": bfs.tolist()}
     if extra_series:
@@ -911,13 +1048,11 @@ def plot_sequential_bf(
                 if math.isfinite(val):
                     rows.append({"n": n_i, "bf": val, "series": label})
                     all_y.append(val)
-    ref_val = 0.0 if is_log else 1.0
     if not rows:
         rows = [{"n": 0, "bf": ref_val, "series": "User prior"}]
         all_y = [ref_val]
 
     df = pl.DataFrame(rows)
-    y_title = "Log(BF\u2081\u2080)" if is_log else ("BF\u2080\u2081" if bf_type == "BF01" else "BF\u2081\u2080")
 
     if is_log:
         lo_raw = min(min(all_y), ref_val)
@@ -1365,13 +1500,24 @@ def plot_number_bunching_sim(
                 "count": counts.astype(np.float64).tolist(),
             }
         )
+
+    obs_f = float(observed)
+    x_lo_raw = min(obs_f, float(df["bin_start"].min())) if df.height > 0 else obs_f - 0.5
+    x_hi_raw = max(obs_f, float(df["bin_end"].max())) if df.height > 0 else obs_f + 0.5
+    x_span = max(1e-6, x_hi_raw - x_lo_raw)
+    x_scale = alt.Scale(domain=[x_lo_raw - 0.04 * x_span, x_hi_raw + 0.04 * x_span], zero=False, nice=False)
+
+    max_y = float(df["count"].max()) if df.height > 0 else 1.0
+    y_top = max(1.0, max_y * 1.15)
+    y_scale = alt.Scale(domain=[0.0, y_top], nice=True)
+
     bars = (
         alt.Chart(df)
         .mark_bar(opacity=0.75, color="#94A3B8", clip=True)
         .encode(
-            x=alt.X("bin_start:Q", bin=alt.Bin(binned=True), title=x_label),
+            x=alt.X("bin_start:Q", bin=alt.Bin(binned=True), title=x_label, scale=x_scale),
             x2=alt.X2("bin_end:Q"),
-            y=alt.Y("count:Q", title="Simulated frequency"),
+            y=alt.Y("count:Q", title="Simulated frequency", scale=y_scale),
             tooltip=[
                 alt.Tooltip("bin_start:Q", title="From", format=".4f"),
                 alt.Tooltip("bin_end:Q", title="To", format=".4f"),
@@ -1379,20 +1525,23 @@ def plot_number_bunching_sim(
             ],
         )
     )
-    obs_df = pl.DataFrame({"obs": [float(observed)]})
+    obs_df = pl.DataFrame({"obs": [obs_f]})
     rule = (
         alt.Chart(obs_df)
         .mark_rule(strokeDash=[5, 4], strokeWidth=2, color="#2563EB", clip=True)
-        .encode(x=alt.X("obs:Q", title=x_label))
+        .encode(x=alt.X("obs:Q", title=x_label, scale=x_scale))
     )
-    max_y = float(df["count"].max()) if df.height > 0 else 1.0
-    lbl_df = pl.DataFrame({"obs": [float(observed)], "y": [max_y * 0.92], "txt": [f"Observed = {observed:.3f}"]})
+    # Place Observed label toward the open interior of the plot so it is never clipped at the left/right edge
+    obs_on_left = obs_f <= 0.5 * (x_lo_raw + x_hi_raw)
+    lbl_align = "left" if obs_on_left else "right"
+    lbl_dx = 6 if obs_on_left else -6
+    lbl_df = pl.DataFrame({"obs": [obs_f], "y": [max_y * 1.04], "txt": [f"Observed = {obs_f:.3f}"]})
     lbl = (
         alt.Chart(lbl_df)
-        .mark_text(align="right", dx=-6, color="#2563EB", fontWeight="bold", clip=True)
+        .mark_text(align=lbl_align, dx=lbl_dx, color="#2563EB", fontWeight="bold", clip=True)
         .encode(
-            x=alt.X("obs:Q", title=x_label),
-            y=alt.Y("y:Q", title="Simulated frequency"),
+            x=alt.X("obs:Q", title=x_label, scale=x_scale),
+            y=alt.Y("y:Q", title="Simulated frequency", scale=y_scale),
             text="txt:N",
         )
     )
@@ -1411,13 +1560,18 @@ def plot_number_bunching_values(
     cnts = np.asarray(unique_counts, dtype=np.int64)
     x_title, x_axis = _axis_for_meta(value_meta, value_label)
     x_kw: dict[str, Any] = {"axis": x_axis} if x_axis is not None else {}
+    y_max = int(np.max(cnts)) if len(cnts) > 0 else 1
+    y_top = float(max(2, math.ceil(y_max * 1.25))) if no_heads > 0 else float(max(1, y_max))
+    y_scale = alt.Scale(domain=[0.0, y_top], nice=True)
+    y_axis = alt.Axis(tickMinStep=1)
+
     df = pl.DataFrame({"x": vals.tolist(), "y": cnts.tolist()})
     bars = (
         alt.Chart(df)
         .mark_bar(size=3 if len(vals) > 80 else 6, clip=True)
         .encode(
             x=alt.X("x:Q", title=x_title, **x_kw),
-            y=alt.Y("y:Q", title="Frequency"),
+            y=alt.Y("y:Q", title="Frequency", scale=y_scale, axis=y_axis),
             tooltip=[
                 alt.Tooltip("x:Q", title=x_title, format=".4g"),
                 alt.Tooltip("y:Q", title="Frequency", format=",.0f"),
@@ -1439,7 +1593,7 @@ def plot_number_bunching_values(
             .mark_text(dy=-8, fontSize=11, fontWeight="bold", clip=True)
             .encode(
                 x=alt.X("x:Q", title=x_title, **x_kw),
-                y=alt.Y("y:Q", title="Frequency"),
+                y=alt.Y("y:Q", title="Frequency", scale=y_scale, axis=y_axis),
                 text="lbl:N",
             )
         )

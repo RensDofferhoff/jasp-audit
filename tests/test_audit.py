@@ -1624,3 +1624,94 @@ def test_regression_repeated_test_value_cor_shuffle_modes_r_jfa_parity(tmp_path:
     assert math.isclose(vc_row["cor"], 0.126801457211489, rel_tol=1e-10)
     assert math.isclose(vc_row["t"], 0.973549504746386, rel_tol=1e-10)
     assert math.isclose(vc_row["pvalue"], 0.334323184940774, rel_tol=1e-10)
+
+
+def test_wave4_p1_audit_plot_parity_fixes():
+    from jasp_audit._plots import (
+        plot_audit_prior_posterior,
+        plot_book_audit_scatter,
+        plot_evaluation_objectives,
+        plot_number_bunching_sim,
+        plot_number_bunching_values,
+        plot_sample_size_distributions,
+        plot_sequential_bf,
+    )
+
+    # 1. Number bunching sim: Observed label dynamically placed inside plot (never clipped at left edge)
+    sim_left = plot_number_bunching_sim(
+        simulated=np.linspace(3.8, 4.05, 100), observed=3.41, x_label="Entropy"
+    ).to_dict()
+    lbl_left = sim_left["layer"][2]
+    assert lbl_left["mark"]["align"] == "left" and lbl_left["mark"]["dx"] > 0
+    assert lbl_left["encoding"]["x"]["scale"]["domain"][0] < 3.41
+    sim_right = plot_number_bunching_sim(
+        simulated=np.linspace(1.0, 2.0, 100), observed=3.5, x_label="Average frequency"
+    ).to_dict()
+    lbl_right = sim_right["layer"][2]
+    assert lbl_right["mark"]["align"] == "right" and lbl_right["mark"]["dx"] < 0
+
+    # 2. Number bunching histogram: y-domain headroom so tallest bar label (count=8) never clips
+    hist_spec = plot_number_bunching_values(
+        unique_values=np.array([14.95, 29.5, 42.25]),
+        unique_counts=np.array([8, 7, 6]),
+        value_label="Bunched Fee ($)",
+        no_heads=2,
+    ).to_dict()
+    y_dom_h = hist_spec["layer"][0]["encoding"]["y"]["scale"]["domain"]
+    assert y_dom_h[1] >= 10.0
+    assert hist_spec["layer"][0]["encoding"]["y"]["axis"]["tickMinStep"] == 1
+
+    # 3. Evaluation objectives: x-domain headroom for "15.00%" and full y labelLimit
+    obj_spec = plot_evaluation_objectives(
+        mle=0.0932, ub=0.1214, precision=0.0282, materiality=0.15, min_precision=None
+    ).to_dict()
+    assert obj_spec["layer"][0]["encoding"]["x"]["scale"]["domain"][1] >= 0.15 * 1.2
+    assert obj_spec["layer"][0]["encoding"]["y"]["axis"]["labelLimit"] >= 200
+
+    # 4. Book vs Audit scatter: leader lines & vertically spaced labels near origin
+    bv = np.array([180.0, 240.0, 290.0, 330.0, 810.0, 1090.0, 1630.0, 15000.0])
+    av = np.array([54.0, 195.0, 190.0, 240.0, 874.0, 598.0, 816.0, 15000.0])
+    ids = [f"INV-{i:04d}" for i in range(1, len(bv) + 1)]
+    sc_spec = plot_book_audit_scatter(
+        book_values=bv, audit_values=av, item_ids=ids, show_correlation=True, show_ids=True
+    ).to_dict()
+    sc_marks = [ly["mark"]["type"] if isinstance(ly["mark"], dict) else ly["mark"] for ly in sc_spec["layer"]]
+    assert "rule" in sc_marks  # leader lines present
+    lbl_layers = [
+        ly for ly in sc_spec["layer"]
+        if (ly["mark"]["type"] if isinstance(ly["mark"], dict) else ly["mark"]) == "text"
+        and ly["encoding"]["text"]["field"] == "item_id"
+    ]
+    assert len(lbl_layers) >= 1
+    lys = sorted(r["ly"] for ly in lbl_layers for r in sc_spec["datasets"][ly["data"]["name"]])
+    assert len(lys) == 7
+    assert min(lys[i + 1] - lys[i] for i in range(len(lys) - 1)) >= 0.05 * (15000.0 - 54.0)
+
+    # 5. Single-series Sequential BF: dedicated right-margin Jeffreys panel (zero text over curve)
+    seq_spec = plot_sequential_bf(
+        n_vals=list(range(0, 53)),
+        bf_vals=[1.0] + [float(math.exp(-0.3 + 0.075 * i)) for i in range(1, 53)],
+        bf_type="BF10",
+    ).to_dict()
+    assert "vconcat" in seq_spec and len(seq_spec["vconcat"]) == 2
+    body = seq_spec["vconcat"][1]
+    assert "hconcat" in body and len(body["hconcat"]) == 2
+    main_marks = [ly["mark"]["type"] if isinstance(ly["mark"], dict) else ly["mark"] for ly in body["hconcat"][0]["layer"]]
+    assert "text" not in main_marks
+    ev_marks = [ly["mark"]["type"] if isinstance(ly["mark"], dict) else ly["mark"] for ly in body["hconcat"][1]["layer"]]
+    assert "text" in ev_marks
+
+    # 6. Planning sample size distributions: x-domain headroom so "60"/"59" labels never clip
+    dist_spec = plot_sample_size_distributions(["Poisson", "Binomial", "Hypergeometric"], [60, 59, 57], [0.0, 0.0, 0.0]).to_dict()
+    assert dist_spec["layer"][0]["encoding"]["x"]["scale"]["domain"][1] >= 60.0 * 1.15
+
+    # 7. Bayesian planning prior & expected posterior: full [0, 1] x-range & zero spurious red rule
+    pp_spec = plot_audit_prior_posterior(
+        prior={"likelihood": "poisson", "description": {"alpha": 1.0, "beta": 13.0}, "statistics": {"ub": 0.23}},
+        posterior={"likelihood": "poisson", "description": {"alpha": 1.0, "beta": 60.0}, "statistics": {"ub": 0.05}},
+        materiality=0.05,
+        show_posterior=True,
+        show_info=False,
+    ).to_dict()
+    assert "layer" not in pp_spec  # pure line chart without spurious red materiality rule
+    assert pp_spec["encoding"]["x"]["scale"]["domain"] == [0.0, 1.0]
